@@ -105,52 +105,6 @@
 
   /* ------------------------------------------------------- 加解密 */
 
-  async function deriveKey(pin, salt) {
-    const km = await crypto.subtle.importKey('raw', enc.encode(pin), 'PBKDF2', false, ['deriveBits'])
-    const bits = await crypto.subtle.deriveBits(
-      { name: 'PBKDF2', salt, iterations: 120000, hash: 'SHA-256' },
-      km,
-      256
-    )
-    return new Uint8Array(bits)
-  }
-
-  async function createIdentity(pin, name) {
-    const kp = nacl.box.keyPair()
-    const salt = nacl.randomBytes(16)
-    const key = await deriveKey(pin, salt)
-    const nonce = nacl.randomBytes(24)
-    const sealed = nacl.secretbox(kp.secretKey, nonce, key)
-
-    const data = await api('register', { name, pubKey: b64e(kp.publicKey) })
-    state.token = data.token
-    state.sk = kp.secretKey
-
-    writeId({
-      id: data.id,
-      token: data.token,
-      name: data.name,
-      pub: b64e(kp.publicKey),
-      salt: b64e(salt),
-      nonce: b64e(nonce),
-      box: b64e(sealed),
-      status: data.status,
-      isAdmin: !!data.isAdmin
-    })
-    return data
-  }
-
-  async function unlockIdentity(pin) {
-    const rec = readId()
-    if (!rec) return false
-    const key = await deriveKey(pin, b64d(rec.salt))
-    const sk = nacl.secretbox.open(b64d(rec.box), b64d(rec.nonce), key)
-    if (!sk) return false
-    state.sk = sk
-    state.token = rec.token
-    return true
-  }
-
   function peerShared(pubB64) {
     if (!pubB64 || !state.sk) return null
     try {
@@ -490,27 +444,19 @@
 
   function requestGate() {
     const rec = readId()
-    if (rec) {
-      state.token = rec.token
-      state.pin = ''
-      renderDots('#unlockDots', 0)
-      $('#unlockErr').textContent = ''
-      openSheet('unlock')
-    } else {
-      state.pin = ''
-      renderDots('#authDots', 0)
-      $('#authErr').textContent = ''
-      $('#authFoot').textContent = '6 位数字，用于每次进入时解锁'
-      openSheet('auth')
-    }
+    setMode('login')
+    $('#uname').value = (rec && rec.uname) || ''
+    $('#pass').value = ''
+    openSheet('auth')
+    setTimeout(() => {
+      const el = rec && rec.uname ? $('#pass') : $('#uname')
+      try {
+        el.focus()
+      } catch (_) {}
+    }, 280)
   }
 
-  /* ------------------------------------------------------- 键盘 */
-
-  function renderDots(sel, n) {
-    const dots = $$(sel + ' i')
-    dots.forEach((d, i) => d.classList.toggle('on', i < n))
-  }
+  /* ------------------------------------------------------- 小工具 */
 
   function shake(sel) {
     const el = $(sel)
@@ -518,100 +464,197 @@
     setTimeout(() => el.classList.remove('shake'), 360)
   }
 
-  function buildPad(sel, onKey) {
-    const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '清空', '0', '⌫']
-    const pad = $(sel)
-    pad.innerHTML = ''
-    keys.forEach(k => {
-      const b = document.createElement('button')
-      b.textContent = k
-      if (k === '清空' || k === '⌫') b.className = 'fn'
-      b.type = 'button'
-      b.addEventListener('click', () => onKey(k))
-      pad.appendChild(b)
-    })
+  /* ------------------------------------------------------- 登录 / 注册 */
+
+  const UNAME_RE = /^[A-Za-z0-9_]{3,20}$/
+  const KDF_ITER = 210000
+  const SK_KEY = 'gl.v4.sk'
+
+  let authMode = 'login'
+
+  function hexToBytes(hex) {
+    const out = new Uint8Array(hex.length / 2)
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16)
+    return out
   }
 
-  /* ------------------------------------------------------- 解锁 / 注册 */
-
-  function bindUnlock() {
-    buildPad('#unlockPad', k => {
-      if (state.busy) return
-      if (k === '⌫') state.pin = state.pin.slice(0, -1)
-      else if (k === '清空') state.pin = ''
-      else if (state.pin.length < 6) state.pin += k
-      $('#unlockErr').textContent = ''
-      renderDots('#unlockDots', state.pin.length)
-      if (state.pin.length === 6) doUnlock()
-    })
+  /**
+   * 同一个密码派生两路：
+   *   authKey —— 上送服务器做身份认证
+   *   kek     —— 只在本机用来解开托管的私钥，永不上送
+   * 两路用不同盐，所以服务器即使存了 authKey 也解不开私钥。
+   */
+  async function derive(password, saltHex) {
+    const km = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits'])
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: hexToBytes(saltHex), iterations: KDF_ITER, hash: 'SHA-256' },
+      km,
+      256
+    )
+    return new Uint8Array(bits)
   }
 
-  async function doUnlock() {
-    state.busy = true
-    const pin = state.pin
-    const good = await unlockIdentity(pin).catch(() => false)
-    if (!good) {
-      state.busy = false
-      state.pin = ''
-      renderDots('#unlockDots', 0)
-      shake('#unlockDots')
-      $('#unlockErr').textContent = '口令不正确'
-      return
-    }
-    let me
-    try {
-      me = await api('me')
-    } catch (e) {
-      state.busy = false
-      state.pin = ''
-      renderDots('#unlockDots', 0)
-      $('#unlockErr').textContent = e.message
-      return
-    }
-    state.me = me
-    state.busy = false
-    state.pin = ''
-    closeSheet('unlock')
-    const rec = readId()
-    if (rec) writeId(Object.assign(rec, { status: me.status, isAdmin: me.isAdmin }))
-    routeByStatus()
+  function authErr(msg) {
+    $('#authErr').textContent = msg || ''
+    if (msg) shake('#authErr')
+    return null
   }
 
-  function bindAuth() {
-    buildPad('#authPad', k => {
-      if (state.busy) return
-      if (k === '⌫') state.pin = state.pin.slice(0, -1)
-      else if (k === '清空') state.pin = ''
-      else if (state.pin.length < 6) state.pin += k
-      $('#authErr').textContent = ''
-      $('#authFoot').textContent = '6 位数字，用于每次进入时解锁'
-      renderDots('#authDots', state.pin.length)
-      if (state.pin.length === 6) doRegister()
+  function setMode(m) {
+    authMode = m
+    const reg = m === 'register'
+    $('#authCap').textContent = reg ? '注册账号' : '登录'
+    $('#authHint').textContent = reg
+      ? '密码同时用来加密你的私钥，忘记就无法找回'
+      : '密码在本机派生成密钥，服务器只存摘要'
+    $('#authGo').textContent = reg ? '注册并进入' : '登录'
+    $('#nickRow').classList.toggle('hide', !reg)
+    $('#authSwap').innerHTML = reg ? '已有账号？<b>登录</b>' : '还没有账号？<b>注册</b>'
+    $('#pass').setAttribute('autocomplete', reg ? 'new-password' : 'current-password')
+    authErr('')
+  }
+
+  function saveSession(o) {
+    writeId({
+      v: 4,
+      id: o.id || '',
+      token: o.token || '',
+      uname: o.uname || '',
+      name: o.name || '',
+      pub: o.pub || '',
+      status: o.status || '',
+      isAdmin: !!o.isAdmin
     })
   }
 
   async function doRegister() {
-    state.busy = true
-    const pin = state.pin
+    if (state.busy) return
+    const uname = ($('#uname').value || '').trim().toLowerCase()
+    const password = $('#pass').value || ''
     const name = ($('#nick').value || '').trim()
-    $('#authFoot').textContent = '正在生成本机密钥…'
-    let data
+
+    if (!UNAME_RE.test(uname)) return authErr('用户名需 3-20 位字母、数字或下划线')
+    if (password.length < 8) return authErr('密码至少 8 位')
+
+    state.busy = true
+    const btn = $('#authGo')
+    const label = btn.textContent
+    btn.disabled = true
+    btn.textContent = '正在创建…'
     try {
-      data = await createIdentity(pin, name)
+      const s = await api('salt', { uname })
+      if (s.exists) return authErr('这个用户名已被占用')
+
+      const authKey = b64e(await derive(password, s.authSalt))
+      const kek = await derive(password, s.keySalt)
+
+      const kp = nacl.box.keyPair()
+      const nonce = nacl.randomBytes(24)
+      const sealed = nacl.secretbox(kp.secretKey, nonce, kek)
+
+      const data = await api('register', {
+        uname,
+        name,
+        pubKey: b64e(kp.publicKey),
+        authSalt: s.authSalt,
+        keySalt: s.keySalt,
+        authKey,
+        keyBox: { n: b64e(nonce), b: b64e(sealed) }
+      })
+
+      state.token = data.token
+      state.sk = kp.secretKey
+      sessionStorage.setItem(SK_KEY, b64e(kp.secretKey))
+      saveSession({
+        id: data.id,
+        token: data.token,
+        uname: data.uname,
+        name: data.name,
+        pub: b64e(kp.publicKey),
+        status: data.status,
+        isAdmin: data.isAdmin
+      })
+      state.me = { id: data.id, name: data.name, uname: data.uname, status: data.status, isAdmin: data.isAdmin }
+      $('#pass').value = ''
+      closeSheet('auth')
+      toast('账号已创建')
+      routeByStatus()
     } catch (e) {
+      authErr(e.message)
+    } finally {
       state.busy = false
-      state.pin = ''
-      renderDots('#authDots', 0)
-      $('#authErr').textContent = e.message
-      $('#authFoot').textContent = '6 位数字，用于每次进入时解锁'
-      return
+      btn.disabled = false
+      btn.textContent = label
     }
-    state.me = { id: data.id, name: data.name, status: data.status, isAdmin: data.isAdmin }
-    state.busy = false
-    state.pin = ''
-    closeSheet('auth')
-    toast('存档已创建')
-    routeByStatus()
+  }
+
+  async function doLogin() {
+    if (state.busy) return
+    const uname = ($('#uname').value || '').trim().toLowerCase()
+    const password = $('#pass').value || ''
+
+    if (!UNAME_RE.test(uname)) return authErr('用户名需 3-20 位字母、数字或下划线')
+    if (!password) return authErr('请输入密码')
+
+    state.busy = true
+    const btn = $('#authGo')
+    const label = btn.textContent
+    btn.disabled = true
+    btn.textContent = '正在登录…'
+    try {
+      const s = await api('salt', { uname })
+      if (!s.exists) return authErr('用户名不存在，先注册一个')
+
+      const authKey = b64e(await derive(password, s.authSalt))
+      const data = await api('login', { uname, authKey })
+
+      // 用同一密码的另一路派生，把服务器托管的私钥解回来
+      const kek = await derive(password, data.keySalt || s.keySalt)
+      const sk = nacl.secretbox.open(b64d(data.keyBox.b), b64d(data.keyBox.n), kek)
+      if (!sk) return authErr('私钥解密失败，密码可能不对')
+
+      state.token = data.token
+      state.sk = sk
+      sessionStorage.setItem(SK_KEY, b64e(sk))
+      saveSession({
+        id: data.id,
+        token: data.token,
+        uname: data.uname,
+        name: data.name,
+        pub: data.pubKey,
+        status: data.status,
+        isAdmin: data.isAdmin
+      })
+      state.me = { id: data.id, name: data.name, uname: data.uname, status: data.status, isAdmin: data.isAdmin }
+      $('#pass').value = ''
+      closeSheet('auth')
+      toast('已登录')
+      routeByStatus()
+    } catch (e) {
+      authErr(e.message)
+    } finally {
+      state.busy = false
+      btn.disabled = false
+      btn.textContent = label
+    }
+  }
+
+  function bindAuth() {
+    $('#authGo').addEventListener('click', () => {
+      if (state.busy) return
+      if (authMode === 'register') doRegister()
+      else doLogin()
+    })
+    $('#authSwap').addEventListener('click', () => {
+      if (state.busy) return
+      setMode(authMode === 'login' ? 'register' : 'login')
+    })
+    $('#uname').addEventListener('keydown', e => {
+      if (e.key === 'Enter') $('#pass').focus()
+    })
+    $('#pass').addEventListener('keydown', e => {
+      if (e.key === 'Enter') $('#authGo').click()
+    })
   }
 
   function routeByStatus() {
@@ -672,11 +715,41 @@
   function goLock() {
     stopAll()
     state.sk = null
+    state.token = ''
     state.me = null
     state.msgs = []
     state.room = null
     state.shared = null
+    try {
+      sessionStorage.removeItem(SK_KEY)
+    } catch (_) {}
     show('game')
+  }
+
+  // 只清凭证，留着用户名好让下次登录不用重敲
+  function clearSession() {
+    try {
+      sessionStorage.removeItem(SK_KEY)
+    } catch (_) {}
+    const rec = readId() || {}
+    writeId({ v: 4, uname: rec.uname || '', name: rec.name || '' })
+  }
+
+  async function doLogout() {
+    if (state.token) {
+      try {
+        await api('logout')
+      } catch (_) {}
+    }
+    clearSession()
+    goLock()
+    toast('已退出登录')
+  }
+
+  function handle401() {
+    clearSession()
+    goLock()
+    requestGate()
   }
 
   /* ------------------------------------------------------- SSE */
@@ -779,7 +852,7 @@
     try {
       rooms = await api('rooms')
     } catch (e) {
-      if (e.status === 401) return goLock()
+      if (e.status === 401) return handle401()
       rooms = []
     }
     renderRooms()
@@ -841,6 +914,10 @@
       html += '<div class="mb-row" data-act="create">生成配对码<span class="v">›</span></div>'
       html += '<div class="mb-row" data-act="join">输入配对码<span class="v">›</span></div>'
       if (admin) html += '<div class="mb-row" data-act="admin">注册审核' + (n ? '（' + n + '）' : '') + '<span class="v">›</span></div>'
+      if (state.me) {
+        const who = state.me.uname ? '@' + state.me.uname : state.me.name
+        html += '<div class="mb-row" data-act="logout">退出登录<span class="v">' + who + '</span></div>'
+      }
       html += '<div class="mb-cancel" data-act="cancel">取消</div>'
       modal(html)
 
@@ -852,6 +929,7 @@
           if (act === 'create') doCreate()
           if (act === 'join') askCode()
           if (act === 'admin') openAdmin()
+          if (act === 'logout') doLogout()
         })
       })
     })
@@ -1440,20 +1518,10 @@
   }
 
   function bindLifecycle() {
-    let hiddenAt = 0
+    // 改成密码登录后不再做「切后台 30 秒就锁屏」——那个机制原本配 6 位 PIN 才顺手，
+    // 每次回来都敲一遍密码太折腾。需要离开时请用菜单里的「退出登录」。
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        hiddenAt = Date.now()
-      } else if (hiddenAt && Date.now() - hiddenAt > 30000) {
-        hiddenAt = 0
-        if (state.me) {
-          goLock()
-          toast('已自动锁定')
-        }
-      } else {
-        hiddenAt = 0
-        if (state.me) startHeartbeat()
-      }
+      if (!document.hidden && state.me) startHeartbeat()
     })
     window.addEventListener('beforeunload', stopAll)
   }
@@ -1480,8 +1548,12 @@
   function boot() {
     const rec = readId()
     if (rec && rec.token) state.token = rec.token
+    // 私钥只放在 sessionStorage：刷新页面不用重登，关掉浏览器就必须重新输密码
+    try {
+      const skB = sessionStorage.getItem(SK_KEY)
+      if (skB) state.sk = b64d(skB)
+    } catch (_) {}
 
-    bindUnlock()
     bindAuth()
     bindCore()
     bindSecretEntry()
@@ -1501,8 +1573,28 @@
       setTimeout(() => {
         $('#notice').hidden = false
       }, 500)
+      setTimeout(resumeSession, 700)
     } else {
       startSplash()
+      // 广告页本来就要播几秒，恢复会话压到它快结束时再切，观感上像是「跳过广告进了主界面」
+      setTimeout(resumeSession, 3600)
+    }
+  }
+
+  async function resumeSession() {
+    // 用户可能在这几秒里已经手动登录/注册完了，或者正停在登录面板上，别去打断
+    if (state.me) return
+    if ($('#auth').classList.contains('active')) return
+    if (!state.token || !state.sk) return
+    try {
+      const me = await api('me')
+      state.me = me
+      if (me.status === 'approved') routeByStatus()
+      else if (me.status === 'pending') routeByStatus()
+      else handle401()
+    } catch (e) {
+      if (e.status === 401) clearSession()
+      state.token = ''
     }
   }
 

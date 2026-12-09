@@ -24,6 +24,9 @@ const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data')
 const DB_FILE = path.join(DATA_DIR, 'db.json')
 const BLOB_DIR = path.join(DATA_DIR, 'blobs')
 const AUTO_APPROVE = process.env.AUTO_APPROVE === '1'
+// 账号改为用户名 + 密码后，密码本身就是身份凭证，默认不再需要人工审批。
+// 想恢复邀请制：设 REQUIRE_APPROVAL=1（AUTO_APPROVE=1 仍然优先放行）。
+const REQUIRE_APPROVAL = process.env.REQUIRE_APPROVAL === '1' && !AUTO_APPROVE
 const KV_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '')
 const KV_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || ''
 const KV_KEY = process.env.KV_KEY || 'ghostlink:db'
@@ -313,23 +316,92 @@ function readBody(req, limit) {
 
 /* ------------------------------------------------------------------ 业务 */
 
+const UNAME_RE = /^[A-Za-z0-9_]{3,20}$/
+const AUTH_KEY_RE = /^[A-Za-z0-9+/=]{40,64}$/
+const LOGIN_MAX_FAIL = 5
+const LOGIN_LOCK_MS = 60 * 1000
+
+// 登录失败计数放内存：进程重启即清零，够挡住在线撞库，不值得落库
+const loginFails = new Map()
+
 const api = {}
 
+function userByName(uname) {
+  const key = String(uname || '').trim().toLowerCase()
+  if (!key) return null
+  for (const id in db.users) {
+    const u = db.users[id]
+    if (u.uname && u.uname === key) return u
+  }
+  return null
+}
+
+/**
+ * 客户端不会把密码发上来，只发 PBKDF2 派生出的 authKey。
+ * 服务端再套一层 scrypt 存摘要 —— 库泄露了也拿不到可直接重放的凭证。
+ */
+function makeVerifier(authKey) {
+  const salt = crypto.randomBytes(16).toString('hex')
+  const hash = crypto.scryptSync(authKey, salt, 32).toString('hex')
+  return salt + ':' + hash
+}
+
+function checkVerifier(authKey, stored) {
+  if (!stored || stored.indexOf(':') < 0) return false
+  const i = stored.indexOf(':')
+  const salt = stored.slice(0, i)
+  const hash = stored.slice(i + 1)
+  let got
+  try {
+    got = crypto.scryptSync(authKey, salt, 32).toString('hex')
+  } catch (_) {
+    return false
+  }
+  const a = Buffer.from(got, 'hex')
+  const b = Buffer.from(hash, 'hex')
+  if (a.length !== b.length || !a.length) return false
+  return crypto.timingSafeEqual(a, b)
+}
+
 api.register = async (body, res) => {
-  const name = String(body.name || '').trim().slice(0, 24)
+  const uname = String(body.uname || '').trim().toLowerCase()
+  if (!UNAME_RE.test(uname)) return fail(res, '用户名需 3-20 位字母、数字或下划线')
+
+  const authKey = String(body.authKey || '')
+  if (!AUTH_KEY_RE.test(authKey)) return fail(res, '密码摘要格式不对')
+
   const pubKey = String(body.pubKey || '')
   if (!/^[A-Za-z0-9+/=]{40,64}$/.test(pubKey)) return fail(res, '密钥格式不对')
 
-  const total = Object.keys(db.users).length
-  const first = total === 0
-  const status = first || AUTO_APPROVE ? 'approved' : 'pending'
+  const keyBox = body.keyBox || {}
+  if (!keyBox.b || !keyBox.n) return fail(res, '缺少密钥托管数据')
 
+  const authSalt = String(body.authSalt || '')
+  const keySalt = String(body.keySalt || '')
+  if (!/^[0-9a-f]{32}$/.test(authSalt) || !/^[0-9a-f]{32}$/.test(keySalt)) {
+    return fail(res, '盐值格式不对，请重新加载页面')
+  }
+
+  if (userByName(uname)) return fail(res, '用户名已被占用')
+
+  const name = String(body.name || '').trim().slice(0, 12) || uname
   const id = rid(8)
   const token = rid(24)
+
+  // 第一个「带密码的账号」成为管理员。老数据里没有 uname 的记录不占位，
+  // 避免历史遗留记录把管理员名额永久占掉。
+  const first = !Object.values(db.users).some(u => u.isAdmin && u.uname)
+  const status = REQUIRE_APPROVAL && !first ? 'pending' : 'approved'
+
   const user = {
     id,
-    name: name || '设备 ' + id.slice(-4),
+    name,
+    uname,
     pubKey,
+    authSalt,
+    keySalt,
+    authVerifier: makeVerifier(authKey),
+    keyBox: { n: String(keyBox.n), b: String(keyBox.b) },
     tokenHash: hashToken(token),
     status,
     isAdmin: first,
@@ -352,9 +424,79 @@ api.register = async (body, res) => {
     id,
     token,
     name: user.name,
+    uname: user.uname,
     status,
     isAdmin: !!user.isAdmin
   })
+}
+
+/* ---- 登录：客户端先用 salt 派生 authKey，服务端只比对 scrypt 摘要 ---- */
+
+api.salt = async (body, res) => {
+  const uname = String(body.uname || '').trim().toLowerCase()
+  if (!UNAME_RE.test(uname)) return fail(res, '用户名需 3-20 位字母、数字或下划线')
+
+  const u = userByName(uname)
+  if (u && u.authSalt && u.keySalt) {
+    return ok(res, { exists: true, authSalt: u.authSalt, keySalt: u.keySalt })
+  }
+  // 用户名不存在时也回一份随机盐，避免这个接口变成用户名探测器；
+  // 前端据 exists 决定走登录还是注册。
+  return ok(res, { exists: false, authSalt: rid(16), keySalt: rid(16) })
+}
+
+api.login = async (body, res) => {
+  const uname = String(body.uname || '').trim().toLowerCase()
+  if (!UNAME_RE.test(uname)) return fail(res, '用户名或密码错误')
+
+  const now = Date.now()
+  const rec = loginFails.get(uname)
+  if (rec && rec.until > now) {
+    const left = Math.ceil((rec.until - now) / 1000)
+    return fail(res, '尝试次数过多，请 ' + left + ' 秒后再试', 429)
+  }
+
+  const u = userByName(uname)
+  const authKey = String(body.authKey || '')
+  const pass = !!u && AUTH_KEY_RE.test(authKey) && checkVerifier(authKey, u.authVerifier)
+
+  if (!pass) {
+    const r = loginFails.get(uname) || { count: 0, until: 0 }
+    r.count += 1
+    if (r.count >= LOGIN_MAX_FAIL) {
+      r.until = now + LOGIN_LOCK_MS
+      r.count = 0
+    }
+    loginFails.set(uname, r)
+    return fail(res, '用户名或密码错误')
+  }
+
+  loginFails.delete(uname)
+
+  const token = rid(24)
+  u.tokenHash = hashToken(token)
+  u.lastSeen = now
+  if (u.status === 'pending' && !REQUIRE_APPROVAL) u.status = 'approved'
+  scheduleSave()
+
+  ok(res, {
+    id: u.id,
+    token,
+    name: u.name,
+    uname: u.uname,
+    status: u.status,
+    isAdmin: !!u.isAdmin,
+    // 换设备登录要靠这两个把私钥解回来
+    keySalt: u.keySalt,
+    keyBox: u.keyBox,
+    pubKey: u.pubKey
+  })
+}
+
+api.logout = async (body, res, ctx) => {
+  ctx.user.tokenHash = ''
+  scheduleSave()
+  ok(res, null)
 }
 
 api.me = async (body, res, ctx) => {
@@ -362,6 +504,7 @@ api.me = async (body, res, ctx) => {
   ok(res, {
     id: ctx.user.id,
     name: ctx.user.name,
+    uname: ctx.user.uname || '',
     status: ctx.user.status,
     isAdmin: !!ctx.user.isAdmin
   })
@@ -576,7 +719,8 @@ api.notice = async (body, res, ctx) => {
 api.pending = async (body, res, ctx) => {
   if (!ctx.user.isAdmin) return fail(res, '仅管理员可操作', 403)
   const list = Object.values(db.users)
-    .filter(u => u.status === 'pending')
+    // 没有 uname 的是改版前的老记录，没有密码永远登不进来，别占着列表
+    .filter(u => u.status === 'pending' && u.uname)
     .sort((a, b) => a.createdAt - b.createdAt)
     .map(u => ({
       id: u.id,
@@ -669,6 +813,9 @@ function serveStatic(req, res, pathname) {
 
 const ROUTES = {
   register: { fn: api.register, auth: false },
+  salt: { fn: api.salt, auth: false },
+  login: { fn: api.login, auth: false },
+  logout: { fn: api.logout, auth: true },
   me: { fn: api.me, auth: true },
   heartbeat: { fn: api.heartbeat, auth: true },
   rooms: { fn: api.rooms, auth: true },
