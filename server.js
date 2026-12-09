@@ -53,12 +53,17 @@ async function kv(command) {
       Authorization: 'Bearer ' + KV_TOKEN,
       'content-type': 'application/json'
     },
-    body: JSON.stringify(command)
+    body: JSON.stringify(command),
+    // 关键：Upstash 域名写错 / 网络不通时，fetch 默认可能挂很久，
+    // 会把启动流程卡死，Render 健康检查就永远等不到 200。
+    signal: AbortSignal.timeout(8000)
   })
   if (!r.ok) throw new Error('kv ' + r.status)
   const j = await r.json()
   return j.result
 }
+
+let kvLoadFailed = false
 
 async function loadDb() {
   try {
@@ -70,6 +75,7 @@ async function loadDb() {
     }
     if (raw) db = JSON.parse(raw)
   } catch (e) {
+    if (KV_URL && KV_TOKEN) kvLoadFailed = true
     console.error('[db] 载入失败，使用空库：', e.message)
   }
   ensureShape()
@@ -735,7 +741,12 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === '/healthz') {
     res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' })
-    return res.end('ok ' + Object.keys(db.users).length)
+    return res.end('ok ' + (ready ? 'ready' : 'starting') + ' ' + Object.keys(db.users).length)
+  }
+
+  // 数据还没载入完：给客户端一个明确的 503，而不是误判成登录失效
+  if (!ready && url.pathname.startsWith('/api/')) {
+    return fail(res, '服务正在启动，请稍后重试', 503)
   }
 
   if (url.pathname === '/api/events') return handleStream(req, res, url)
@@ -773,11 +784,31 @@ const server = http.createServer(async (req, res) => {
   serveStatic(req, res, url.pathname)
 })
 
-loadDb().then(() => {
-  setInterval(sweepBurns, 1000).unref()
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log('GhostLink Web 已启动 → http://localhost:' + PORT)
-    console.log('用户数：' + Object.keys(db.users).length + '，存储：' + (KV_URL ? 'Upstash Redis' : '本地文件 ' + DB_FILE))
-    if (AUTO_APPROVE) console.log('AUTO_APPROVE=1：新注册免审批')
-  })
+let ready = false
+
+setInterval(sweepBurns, 1000).unref()
+
+// 先绑定端口、再做数据加载：Render 的健康检查必须立刻能拿到 200，
+// 否则 Upstash 慢一点或写错，就会整站被判“部署失败”。
+server.listen(PORT, '0.0.0.0', async () => {
+  console.log('GhostLink Web 已启动 → http://localhost:' + PORT)
+  console.log('存储：' + (KV_URL && KV_TOKEN ? 'Upstash Redis ' + KV_URL : '本地文件 ' + DB_FILE))
+  if (AUTO_APPROVE) console.log('AUTO_APPROVE=1：新注册免审批')
+
+  await loadDb()
+  ready = true
+  console.log('用户数：' + Object.keys(db.users).length)
+
+  if (KV_URL && KV_TOKEN && !kvLoadFailed) {
+    try {
+      await kv(['PING'])
+      console.log('[kv] Upstash 连接正常')
+    } catch (e) {
+      console.error('[kv] Upstash 连接失败：' + e.message +
+        ' —— 检查 UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN（必须是 full access token），' +
+        '当前数据只写本地临时盘，重启会丢')
+    }
+  }
 })
+
+process.on('unhandledRejection', e => console.error('[fatal] 未处理的 Promise 异常：', e && e.stack ? e.stack : e))

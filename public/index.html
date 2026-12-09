@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#070a12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>星轨合成 · StarForge</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='10' fill='%234ff0c8'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div id="stage">
+
+  <!-- ───────────────────────── 启动广告页 ───────────────────────── -->
+  <section id="splash" class="screen active">
+    <div class="ad-top">
+      <span class="ad-tag">广告</span>
+      <span id="adSkip" class="ad-skip">跳过 3</span>
+    </div>
+    <div class="ad-body">
+      <div class="ad-orb">
+        <div class="ring r1"></div>
+        <div class="ring r2"></div>
+        <div class="ring r3"></div>
+        <div class="orb-core"></div>
+      </div>
+      <h1>星轨合成</h1>
+      <p class="ad-sub">把你的能量核心，合到第 100 层</p>
+      <div class="ad-stars">
+        <span>★★★★☆</span>
+        <em>2.3 万人正在玩</em>
+      </div>
+    </div>
+    <div class="ad-foot">
+      <div class="ad-btn">立即开始</div>
+      <div class="ad-note">启动耗时 0.4s · 无需登录</div>
+    </div>
+  </section>
+
+  <!-- ───────────────────────── 游戏主页 ───────────────────────── -->
+  <section id="game" class="screen">
+    <div class="hud">
+      <div class="pill"><span class="ic gem">◆</span><b id="coin">1,280</b><span class="plus">＋</span></div>
+      <div class="pill lv">LV.<b id="lv">1</b></div>
+    </div>
+
+    <div class="stage-area">
+      <div class="halo h1"></div>
+      <div class="halo h2"></div>
+      <div class="rate">合成速率 <b>×1.0</b></div>
+      <i class="spark s1"></i><i class="spark s2"></i><i class="spark s3"></i><i class="spark s4"></i>
+      <div class="core-wrap" id="coreHit">
+        <svg class="core-ring" viewBox="0 0 200 200">
+          <circle cx="100" cy="100" r="86" class="track"></circle>
+          <circle cx="100" cy="100" r="86" class="prog" id="coreProg"></circle>
+        </svg>
+        <div class="core">
+          <div class="core-num" id="energy">128</div>
+          <div class="core-cap">能量核心</div>
+        </div>
+      </div>
+      <div class="combo" id="combo"></div>
+    </div>
+
+    <div class="quest">
+      <div class="q-head">
+        <span>每日任务 · 合成 20 次</span>
+        <b id="qCount">7/20</b>
+      </div>
+      <div class="q-bar"><i id="qBar" style="width:35%"></i></div>
+    </div>
+
+    <div class="notice" id="notice" hidden>
+      <span class="notice-ic">✦</span>
+      <div class="notice-tx"><b>好友邀请</b><span>有位玩家想加你为队友</span></div>
+      <span class="notice-go">查看</span>
+    </div>
+
+    <div class="adbar" id="adbar">
+      <div class="ad-flag">AD</div>
+      <div class="ad-txt">
+        <b>限时礼包 · 首充双倍</b>
+        <span>点击查看详情</span>
+      </div>
+      <div class="ad-cta">领取</div>
+      <div class="ad-fill" id="adFill"></div>
+    </div>
+
+    <nav class="tabs">
+      <div class="tab on"><span>◈</span>合成</div>
+      <div class="tab"><span>◉</span>图鉴</div>
+      <div class="tab"><span>◇</span>任务</div>
+      <div class="tab"><span>◎</span>我的</div>
+    </nav>
+  </section>
+
+  <!-- ───────────────────────── 解锁 —— 已有身份 ───────────────────────── -->
+  <section id="unlock" class="screen overlay">
+    <div class="sheet">
+      <div class="sheet-cap">玩家验证</div>
+      <div class="dots" id="unlockDots">
+        <i></i><i></i><i></i><i></i><i></i><i></i>
+      </div>
+      <div class="sheet-err" id="unlockErr"></div>
+      <div class="pad" id="unlockPad"></div>
+      <div class="sheet-foot" id="unlockFoot">连续验证失败会锁定 30 秒</div>
+      <div class="sheet-close" data-close="unlock">取消</div>
+    </div>
+  </section>
+
+  <!-- ───────────────────────── 注册 —— 首次使用 ───────────────────────── -->
+  <section id="auth" class="screen overlay">
+    <div class="sheet">
+      <div class="sheet-cap">创建本地存档</div>
+      <p class="sheet-hint">口令只用来加密本机存档，忘记无法找回</p>
+      <input id="nick" class="nick" maxlength="12" placeholder="代号（可留空）" autocomplete="off">
+      <div class="dots" id="authDots">
+        <i></i><i></i><i></i><i></i><i></i><i></i>
+      </div>
+      <div class="sheet-err" id="authErr"></div>
+      <div class="pad" id="authPad"></div>
+      <div class="sheet-foot" id="authFoot">6 位数字，用于每次进入时解锁</div>
+      <div class="sheet-close" data-close="auth">取消</div>
+    </div>
+  </section>
+
+  <!-- ───────────────────────── 待审 ───────────────────────── -->
+  <section id="pending" class="screen">
+    <div class="pend-wrap">
+      <div class="pend-ring"><i></i></div>
+      <h2>存档校验中</h2>
+      <p>管理员确认后自动进入</p>
+      <div class="pend-id">申请号 <b id="pendTag">----</b></div>
+      <div class="pend-tip">把申请号发给管理员，或稍等片刻</div>
+    </div>
+  </section>
+
+  <!-- ───────────────────────── 会话列表 ───────────────────────── -->
+  <section id="list" class="screen">
+    <header class="topbar">
+      <div class="tb-l">
+        <span class="tb-dot"></span>
+        <span class="tb-title">我的存档</span>
+      </div>
+      <div class="tb-r">
+        <div class="plus" id="btnNew">＋<i class="badge" id="badge" hidden>0</i></div>
+      </div>
+    </header>
+    <div class="list-body" id="listBody"></div>
+    <div class="list-empty" id="listEmpty">
+      <div class="le-ico">◈</div>
+      <p>还没有会话</p>
+      <span>点右上角 ＋ 生成或输入配对码</span>
+    </div>
+  </section>
+
+  <!-- ───────────────────────── 聊天 ───────────────────────── -->
+  <section id="chat" class="screen">
+    <header class="topbar chat-top">
+      <div class="back" id="btnBack">‹</div>
+      <div class="ct-mid">
+        <div class="ct-name" id="chatName">会话</div>
+        <div class="ct-sub" id="chatSub">端到端加密</div>
+      </div>
+      <div class="more" id="btnMore">⋯</div>
+    </header>
+
+    <div class="feed" id="feed"><div class="feed-inner" id="feedInner"></div></div>
+
+    <div class="compose">
+      <button id="btnPic" class="pic" type="button" aria-label="发送照片">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4.5" width="18" height="15" rx="3"></rect>
+          <circle cx="8.6" cy="10" r="1.5"></circle>
+          <path d="M4 17l4.6-4.3a2 2 0 0 1 2.7 0L16 17"></path>
+          <path d="M14.4 14.4l1.9-1.8a2 2 0 0 1 2.7 0L20 13.6"></path>
+        </svg>
+      </button>
+      <input id="input" class="inp" placeholder="输入消息" autocomplete="off">
+      <button id="btnSend" class="send">发送</button>
+    </div>
+    <input type="file" id="filePick" accept="image/*" hidden>
+    <div class="waitbar" id="waitbar" hidden>
+      <span>等待对方加入 · 配对码 <b id="waitCode"></b></span>
+      <button id="btnCopy">复制</button>
+    </div>
+  </section>
+
+  <!-- ───────────────────────── 审核面板 ───────────────────────── -->
+  <section id="admin" class="screen">
+    <header class="topbar">
+      <div class="back" id="btnBackAdmin">‹</div>
+      <div class="ct-mid"><div class="ct-name">注册审核</div></div>
+      <div style="width:44px"></div>
+    </header>
+    <div class="list-body" id="adminBody"></div>
+    <div class="list-empty" id="adminEmpty"><div class="le-ico">✓</div><p>没有待审设备</p></div>
+  </section>
+
+  <!-- ───────────────────────── 通用弹层 ───────────────────────── -->
+  <div id="toast" class="toast"></div>
+
+  <!-- 图片全屏查看 -->
+  <div id="viewer" class="viewer">
+    <div class="viewer-top"><span id="viewerFuse" class="vfuse"></span><span id="viewerClose" class="vclose">✕</span></div>
+    <img id="viewerImg" alt="">
+  </div>
+
+  <div id="modal" class="modal">
+    <div class="modal-box" id="modalBox"></div>
+  </div>
+
+</div>
+
+<script src="nacl.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

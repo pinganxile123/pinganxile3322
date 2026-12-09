@@ -20,6 +20,13 @@
 传完检查一下：仓库根目录应该能直接看到 `server.js`、`package.json`、`public/`、`README.md`。
 如果看到的是一个 `ghostlink-web` 子文件夹，说明拖错了层级，删掉重传。
 
+> **最容易出问题的一步：`public/` 文件夹必须传上去。**
+> GitHub 网页上传时，拖「文件夹」有时只传了根目录的文件，`public/` 会整个丢掉。
+> 判断方法：仓库首页应该能看到 `public` 这一行，点进去里面有 `index.html`、`app.js`、`style.css`、`nacl.js` 四个文件。
+> 如果 `public` 不存在：
+> - 用 **Docker** 部署 → 构建阶段直接失败，日志是 `COPY public ./public: "/public": not found`
+> - 用 **Node** 部署 → 部署显示成功，但打开网址是 `{"ok":false,"error":"not found"}`
+
 > `data/` 目录不要传。里面是运行时数据，传上去会把本地的测试账号带到线上。
 
 ---
