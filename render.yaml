@@ -1,0 +1,11 @@
+# 可选：用 Render Blueprint 一键创建。
+# 注意 Blueprint 不能选 region（默认 Oregon），国内访问建议按 DEPLOY-RENDER.md
+# 手动创建并选 Singapore。
+services:
+  - type: web
+    name: ghostlink
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /healthz

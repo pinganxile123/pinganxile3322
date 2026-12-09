@@ -1,0 +1,13 @@
+{
+  "name": "ghostlink-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "点对点加密会话 · 伪装成放置游戏的 Web 版",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
