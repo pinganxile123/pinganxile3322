@@ -429,6 +429,9 @@
       holding = true
       bar.classList.add('holding')
       fill.style.width = '0%'
+      requestAnimationFrame(() => {
+        if (holding) fill.style.width = '100%'
+      })
       holdTimer = setTimeout(() => {
         holding = false
         bar.classList.remove('holding')
