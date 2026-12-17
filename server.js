@@ -316,7 +316,8 @@ function readBody(req, limit) {
 
 /* ------------------------------------------------------------------ 业务 */
 
-const UNAME_RE = /^[A-Za-z0-9_]{3,20}$/
+// 用户名：任意语言的字母或数字，可带下划线、点、连字符；1-64 字符
+const UNAME_RE = /^[\p{L}\p{N}_.-]{1,64}$/u
 const AUTH_KEY_RE = /^[A-Za-z0-9+/=]{40,64}$/
 const LOGIN_MAX_FAIL = 5
 const LOGIN_LOCK_MS = 60 * 1000
@@ -365,7 +366,7 @@ function checkVerifier(authKey, stored) {
 
 api.register = async (body, res) => {
   const uname = String(body.uname || '').trim().toLowerCase()
-  if (!UNAME_RE.test(uname)) return fail(res, '用户名需 3-20 位字母、数字或下划线')
+  if (!UNAME_RE.test(uname)) return fail(res, '用户名格式不对：1-64 位，可用中文、字母、数字、下划线、点或连字符')
 
   const authKey = String(body.authKey || '')
   if (!AUTH_KEY_RE.test(authKey)) return fail(res, '密码摘要格式不对')
@@ -384,7 +385,7 @@ api.register = async (body, res) => {
 
   if (userByName(uname)) return fail(res, '用户名已被占用')
 
-  const name = String(body.name || '').trim().slice(0, 12) || uname
+  const name = String(body.name || '').trim().slice(0, 24) || uname.slice(0, 24)
   const id = rid(8)
   const token = rid(24)
 
@@ -434,7 +435,7 @@ api.register = async (body, res) => {
 
 api.salt = async (body, res) => {
   const uname = String(body.uname || '').trim().toLowerCase()
-  if (!UNAME_RE.test(uname)) return fail(res, '用户名需 3-20 位字母、数字或下划线')
+  if (!UNAME_RE.test(uname)) return fail(res, '用户名格式不对：1-64 位，可用中文、字母、数字、下划线、点或连字符')
 
   const u = userByName(uname)
   if (u && u.authSalt && u.keySalt) {

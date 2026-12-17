@@ -568,7 +568,7 @@ body {
 }
 .more { font-size: 20px; letter-spacing: 1px; }
 .ct-mid { flex: 1; text-align: center; min-width: 0; }
-.ct-name { font-size: 14px; font-weight: 600; letter-spacing: 2px; }
+.ct-name { font-size: 14px; font-weight: 600; letter-spacing: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ct-sub { font-size: 10px; color: var(--dim2); margin-top: 2px; }
 
 .feed { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 0 14px; }
@@ -859,7 +859,16 @@ body {
   font-size: 14px;
 }
 .mb-row:active { opacity: 0.6; }
-.mb-row .v { color: var(--cyan); font-size: 12px; }
+.mb-row .v {
+  color: var(--cyan);
+  font-size: 12px;
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  flex: 0 1 auto;
+}
 .mb-row.danger { color: var(--danger); }
 .mb-cancel {
   margin-top: 14px;

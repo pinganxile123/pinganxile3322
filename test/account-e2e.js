@@ -160,15 +160,80 @@ const step = t => console.log(++n + '. ' + t)
   if (!gone) fail('logout 后 token 应失效')
   ok('token 已作废')
 
-  /* 10. 弱密码 / 非法用户名 */
-  step('输入校验')
-  let badU = false
+  /* 10. 用户名与密码长度边界 —— 下限已放开，只挡非法字符和超长值 */
+  step('长度边界')
+  const t10 = Date.now().toString(36).slice(-5)
+
+  // 1 位用户名可用
+  const one = '甲'
+  const sOne = await api('salt', { uname: one })
+  let oneOk = false
   try {
-    await api('salt', { uname: 'ab' })
+    const kp1 = nacl.box.keyPair()
+    const nn1 = nacl.randomBytes(24)
+    const m1 = '边界一位' + t10
+    await api('register', {
+      uname: one, name: '甲',
+      pubKey: b64e(kp1.publicKey),
+      authSalt: sOne.authSalt, keySalt: sOne.keySalt,
+      authKey: b64e(await derive('p', sOne.authSalt)),
+      keyBox: { n: b64e(nn1), b: b64e(nacl.secretbox(kp1.secretKey, nn1, await derive('p', sOne.keySalt))) }
+    })
+    oneOk = true
   } catch (e) {
-    badU = true
+    if (!/占用/.test(e.message)) fail('1 位中文用户名应可用：' + e.message)
+    else oneOk = true
   }
-  if (!badU) fail('2 位用户名应被拒')
+  if (!oneOk) fail('1 位中文用户名被拒')
+  ok('1 位中文用户名可用（1 位密码）')
+
+  // 64 位可用
+  const u64 = 'u' + t10 + '_' + 'x'.repeat(64 - 1 - t10.length - 1)
+  if (u64.length !== 64) fail('构造的 64 位用户名长度不对：' + u64.length)
+  let ok64 = false
+  try {
+    await api('salt', { uname: u64 })
+    ok64 = true
+  } catch (e) { fail('64 位用户名应可用：' + e.message) }
+  if (!ok64) fail('64 位用户名被拒')
+  ok('64 位用户名可用')
+
+  // 超长被拒
+  let longDeny = false
+  try { await api('salt', { uname: 'z'.repeat(65) }) } catch (e) { longDeny = true }
+  if (!longDeny) fail('65 位用户名应被拒')
+  ok('65 位用户名被拒')
+
+  // 非法字符被拒
+  for (const bad of ['a b', 'a/b', 'a@b', '']) {
+    let denied = false
+    try { await api('salt', { uname: bad }) } catch (e) { denied = true }
+    if (!denied) fail('非法用户名应被拒："' + bad + '"')
+  }
+  ok('空格 / 斜杠 / @ / 空值都被拒')
+
+  // 超长密码可注册（密码本身不上传，只影响派生耗时）
+  let longPwOk = false
+  try {
+    const uLong = 'pw' + t10
+    const sL = await api('salt', { uname: uLong })
+    const kpL = nacl.box.keyPair()
+    const nnL = nacl.randomBytes(24)
+    const bigPw = 'P'.repeat(200)
+    await api('register', {
+      uname: uLong, name: '长密码',
+      pubKey: b64e(kpL.publicKey),
+      authSalt: sL.authSalt, keySalt: sL.keySalt,
+      authKey: b64e(await derive(bigPw, sL.authSalt)),
+      keyBox: { n: b64e(nnL), b: b64e(nacl.secretbox(kpL.secretKey, nnL, await derive(bigPw, sL.keySalt))) }
+    })
+    const lg = await api('login', { uname: uLong, authKey: b64e(await derive(bigPw, sL.authSalt)) })
+    longPwOk = !!lg.token
+  } catch (e) { fail('200 位密码应可用：' + e.message) }
+  if (!longPwOk) fail('200 位密码注册或登录失败')
+  ok('200 位密码可注册并登录')
+
+  // 乱写的摘要仍被拒
   let badK = false
   try {
     await api('register', { uname: 'validname', pubKey: b64e(kp.publicKey), authKey: 'x', authSalt: s.authSalt, keySalt: s.keySalt, keyBox: { n: 'a', b: 'b' } })
@@ -176,7 +241,7 @@ const step = t => console.log(++n + '. ' + t)
     badK = true
   }
   if (!badK) fail('乱写的 authKey 应被拒')
-  ok('短用户名 / 非法摘要都被拒')
+  ok('非法摘要被拒')
 
   /* 11. 限流 */
   step('连续失败 5 次触发锁定')

@@ -105,19 +105,19 @@
 
       <label class="auth-field">
         <span>用户名</span>
-        <input id="uname" maxlength="20" placeholder="3-20 位字母、数字或下划线"
+        <input id="uname" maxlength="64" placeholder="1-64 位，中文、字母、数字或下划线"
                autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false">
       </label>
 
       <label class="auth-field">
         <span>密码</span>
-        <input id="pass" type="password" maxlength="72" placeholder="至少 8 位"
+        <input id="pass" type="password" maxlength="256" placeholder="输入密码，长度不限"
                autocomplete="current-password">
       </label>
 
       <label class="auth-field hide" id="nickRow">
         <span>显示代号</span>
-        <input id="nick" maxlength="12" placeholder="对方看到的称呼，可留空" autocomplete="off">
+        <input id="nick" maxlength="24" placeholder="对方看到的称呼，可留空" autocomplete="off">
       </label>
 
       <div class="sheet-err" id="authErr"></div>

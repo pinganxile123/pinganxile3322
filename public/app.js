@@ -466,7 +466,8 @@
 
   /* ------------------------------------------------------- 登录 / 注册 */
 
-  const UNAME_RE = /^[A-Za-z0-9_]{3,20}$/
+  // 与服务端保持一致：任意语言的字母或数字，可带下划线、点、连字符；1-64 字符
+  const UNAME_RE = /^[\p{L}\p{N}_.-]{1,64}$/u
   const KDF_ITER = 210000
   const SK_KEY = 'gl.v4.sk'
 
@@ -533,8 +534,8 @@
     const password = $('#pass').value || ''
     const name = ($('#nick').value || '').trim()
 
-    if (!UNAME_RE.test(uname)) return authErr('用户名需 3-20 位字母、数字或下划线')
-    if (password.length < 8) return authErr('密码至少 8 位')
+    if (!UNAME_RE.test(uname)) return authErr('用户名格式不对：1-64 位，可用中文、字母、数字、下划线')
+    if (!password.trim()) return authErr('请输入密码')
 
     state.busy = true
     const btn = $('#authGo')
@@ -593,7 +594,7 @@
     const uname = ($('#uname').value || '').trim().toLowerCase()
     const password = $('#pass').value || ''
 
-    if (!UNAME_RE.test(uname)) return authErr('用户名需 3-20 位字母、数字或下划线')
+    if (!uname) return authErr('请输入用户名')
     if (!password) return authErr('请输入密码')
 
     state.busy = true
