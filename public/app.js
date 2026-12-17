@@ -348,11 +348,11 @@
     show('game')
     const rec = readId()
     if (!rec) {
-      // 没有身份：给一次轻提示，指向底部广告条
+      // 没有身份：给一次轻提示，指向每日任务卡片（不再依赖广告条，避免被拦截插件隐藏）
       setTimeout(() => {
-        $('#adbar').style.boxShadow = '0 0 0 1px rgba(79,240,200,.55), 0 0 24px rgba(79,240,200,.25)'
-        toast('长按下方广告可领取新手礼包')
-        setTimeout(() => ($('#adbar').style.boxShadow = ''), 5200)
+        $('#quest').classList.add('hint')
+        toast('长按「每日任务」可领取新手礼包')
+        setTimeout(() => $('#quest').classList.remove('hint'), 5200)
       }, 900)
     }
   }
@@ -409,8 +409,8 @@
   let holding = false
 
   function bindSecretEntry() {
-    const bar = $('#adbar')
-    const fill = $('#adFill')
+    const bar = $('#quest')
+    const fill = $('#qHold')
 
     const cancel = () => {
       if (!holding) return

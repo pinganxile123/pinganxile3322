@@ -235,11 +235,31 @@ body {
 .combo.on { opacity: 1; transform: translateY(0); }
 
 .quest {
+  position: relative;
+  overflow: hidden;
   padding: 10px 12px;
   border-radius: 12px;
   background: rgba(16, 22, 40, 0.7);
   border: 1px solid var(--line);
   margin-bottom: 8px;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+}
+.quest > *:not(.q-hold) { position: relative; z-index: 1; }
+.q-hold {
+  position: absolute;
+  left: 0; top: 0; bottom: 0;
+  width: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(79, 240, 200, 0.20), rgba(124, 92, 255, 0.24));
+}
+.quest.holding .q-hold { transition: width 2.4s linear; width: 100%; }
+.quest.holding,
+.quest.hint {
+  border-color: rgba(79, 240, 200, 0.55);
+  box-shadow: 0 0 0 1px rgba(79, 240, 200, 0.35), 0 0 22px rgba(79, 240, 200, 0.18);
 }
 .q-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--dim); margin-bottom: 7px; }
 .q-head b { color: var(--cyan); font-weight: 600; }

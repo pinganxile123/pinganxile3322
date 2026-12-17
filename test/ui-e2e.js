@@ -1,5 +1,5 @@
 /**
- * 浏览器真人链路测试：广告页 → 游戏 → 长按进入 → 注册 → 建房 → 邀请链接
+ * 浏览器真人链路测试：广告页 → 游戏 → 长按每日任务进入 → 注册 → 建房 → 邀请链接
  * → 收发文字 → 已读 → 发照片 → 阅后即焚 → 刷新免登录 → 退出重登
  *
  * 用法：BASE=http://localhost:3103 node test/ui-e2e.js
@@ -33,8 +33,8 @@ async function doAuth(page, { uname, pass, name, register }) {
 }
 
 async function hardRefreshPin(page) {
-  await page.locator('#adbar').scrollIntoViewIfNeeded()
-  const box = await page.locator('#adbar').boundingBox()
+  await page.locator('#quest').scrollIntoViewIfNeeded()
+  const box = await page.locator('#quest').boundingBox()
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
   await page.mouse.down()
   await sleep(2700)
@@ -62,7 +62,7 @@ async function hardRefreshPin(page) {
   await A.locator('#game.active').waitFor()
   console.log('2 进入伪装游戏页，能量值:', await A.locator('#energy').textContent())
 
-  // 2. 长按底部广告条 → 注册面板
+  // 2. 长按每日任务卡片 → 注册面板
   await hardRefreshPin(A)
   await A.locator('#auth.active').waitFor()
   console.log('3 长按 2.4s 唤出注册面板')
