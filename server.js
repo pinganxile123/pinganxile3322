@@ -797,14 +797,15 @@ function serveStatic(req, res, pathname) {
       // 单页应用兜底
       return fs.readFile(path.join(PUBLIC_DIR, 'index.html'), (e2, html) => {
         if (e2) return fail(res, 'not found', 404)
-        res.writeHead(200, { 'content-type': MIME['.html'] })
+        res.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-cache' })
         res.end(html)
       })
     }
     const ext = path.extname(file).toLowerCase()
     res.writeHead(200, {
       'content-type': MIME[ext] || 'application/octet-stream',
-      'cache-control': ext === '.html' ? 'no-cache' : 'public, max-age=86400'
+      // 前端文件一律强制回源校验：发版后立刻生效，不被浏览器/WebView 的旧缓存挡住
+      'cache-control': 'no-cache'
     })
     res.end(buf)
   })
