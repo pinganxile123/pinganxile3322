@@ -1511,7 +1511,6 @@
           '<div class="mb-row" data-ttl="600">10 分钟<span class="v">' + (ttl === 600 ? '当前' : '') + '</span></div>' +
           '<div class="mb-row" data-ttl="1800">30 分钟<span class="v">' + (ttl === 1800 ? '当前' : '') + '</span></div>' +
           '<div class="mb-row" data-ttl="3600">60 分钟<span class="v">' + (ttl === 3600 ? '当前' : '') + '</span></div>' +
-          '<div class="mb-row" data-act="sound">新消息提示音<span class="v">' + (soundOn() ? '开' : '关') + '</span></div>' +
           '<div class="mb-row" data-act="shot">发送截屏提醒<span class="v">›</span></div>' +
           '<div class="mb-row danger" data-act="leave">解除会话</div>' +
           '<div class="mb-cancel" data-act="cancel">取消</div>'
@@ -1531,10 +1530,6 @@
           }
         })
       })
-      $('#modalBox').querySelector('[data-act="sound"]').onclick = () => {
-        closeModal()
-        toggleSound()
-      }
       $('#modalBox').querySelector('[data-act="shot"]').onclick = () => {
         closeModal()
         api('notice', { roomId: state.room.id }).catch(() => {})
