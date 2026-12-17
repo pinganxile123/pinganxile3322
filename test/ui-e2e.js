@@ -141,7 +141,7 @@ async function hardRefreshPin(page) {
   await sleep(400)
   const sub = await A.locator('#chatSub').textContent()
   console.log('13 会话副标题:', sub)
-  if (sub.indexOf('阅后即焚 5s') < 0) fail('TTL 未生效')
+  if (sub.indexOf('阅后即焚 5 秒') < 0) fail('TTL 未生效')
 
   const burnText = '这条会消失'
   await B.locator('#input').fill(burnText)

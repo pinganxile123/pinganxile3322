@@ -426,6 +426,10 @@
 
     bar.addEventListener('pointerdown', e => {
       e.preventDefault()
+      // 按住期间把指针捕获到卡片上：页面横幅出现/布局位移时不会误判为“移出”而中断长按
+      try {
+        bar.setPointerCapture(e.pointerId)
+      } catch (_) {}
       holding = true
       bar.classList.add('holding')
       fill.style.width = '0%'
@@ -442,7 +446,80 @@
 
     bar.addEventListener('pointerup', cancel)
     bar.addEventListener('pointercancel', cancel)
-    bar.addEventListener('pointerleave', cancel)
+    bar.addEventListener('lostpointercapture', cancel)
+  }
+
+  /* ------------------------------------------------------- 提示音 */
+
+  const SND_KEY = 'gl.snd'
+  let audioCtx = null
+  let lastBeep = 0
+
+  function soundOn() {
+    try {
+      return localStorage.getItem(SND_KEY) !== '0'
+    } catch (_) {
+      return true
+    }
+  }
+
+  function setSound(on) {
+    try {
+      localStorage.setItem(SND_KEY, on ? '1' : '0')
+    } catch (_) {}
+  }
+
+  function ensureAudio() {
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext
+        if (!AC) return null
+        audioCtx = new AC()
+      }
+      if (audioCtx.state === 'suspended') audioCtx.resume()
+      return audioCtx
+    } catch (_) {
+      return null
+    }
+  }
+
+  // 新消息双音短提示（WebAudio 合成，不依赖音频文件）
+  function beep() {
+    if (!soundOn()) return
+    const nowMs = Date.now()
+    if (nowMs - lastBeep < 250) return
+    const ctx = ensureAudio()
+    if (!ctx || ctx.state === 'closed') return
+    lastBeep = nowMs
+    try {
+      const t0 = ctx.currentTime + 0.01
+      const tone = (freq, at, dur, vol) => {
+        const o = ctx.createOscillator()
+        const g = ctx.createGain()
+        o.type = 'sine'
+        o.frequency.value = freq
+        g.gain.setValueAtTime(0.0001, at)
+        g.gain.exponentialRampToValueAtTime(vol, at + 0.015)
+        g.gain.exponentialRampToValueAtTime(0.0001, at + dur)
+        o.connect(g)
+        g.connect(ctx.destination)
+        o.start(at)
+        o.stop(at + dur + 0.03)
+      }
+      tone(880, t0, 0.12, 0.12)
+      tone(1320, t0 + 0.15, 0.18, 0.10)
+    } catch (_) {}
+  }
+
+  function toggleSound() {
+    const on = !soundOn()
+    setSound(on)
+    if (on) {
+      ensureAudio()
+      beep()
+    }
+    toast(on ? '新消息提示音已开启' : '新消息提示音已关闭')
+    return on
   }
 
   function requestGate() {
@@ -465,6 +542,21 @@
     const el = $(sel)
     el.classList.add('shake')
     setTimeout(() => el.classList.remove('shake'), 360)
+  }
+
+  // 时长显示：60 秒内按秒，超过按 分:秒
+  function fmtLeft(sec) {
+    sec = Math.max(0, Math.ceil(sec))
+    if (sec < 60) return sec + 's'
+    const m = Math.floor(sec / 60)
+    const r = sec % 60
+    return m + ':' + String(r).padStart(2, '0')
+  }
+
+  function fmtTtl(sec) {
+    if (!sec) return '已关闭'
+    if (sec < 60) return sec + ' 秒'
+    return Math.round(sec / 60) + ' 分钟'
   }
 
   /* ------------------------------------------------------- 登录 / 注册 */
@@ -785,6 +877,7 @@
 
   function onPush(d) {
     if (d.type === 'msg') {
+      beep()
       if (state.room && state.room.id === d.roomId) {
         const m = ingest(d.msg)
         if (m) {
@@ -918,6 +1011,7 @@
       html += '<div class="mb-row" data-act="create">生成配对码<span class="v">›</span></div>'
       html += '<div class="mb-row" data-act="join">输入配对码<span class="v">›</span></div>'
       if (admin) html += '<div class="mb-row" data-act="admin">注册审核' + (n ? '（' + n + '）' : '') + '<span class="v">›</span></div>'
+      html += '<div class="mb-row" data-act="sound">新消息提示音<span class="v">' + (soundOn() ? '开' : '关') + '</span></div>'
       if (state.me) {
         const who = state.me.uname ? '@' + state.me.uname : state.me.name
         html += '<div class="mb-row" data-act="logout">退出登录<span class="v">' + who + '</span></div>'
@@ -933,6 +1027,7 @@
           if (act === 'create') doCreate()
           if (act === 'join') askCode()
           if (act === 'admin') openAdmin()
+          if (act === 'sound') toggleSound()
           if (act === 'logout') doLogout()
         })
       })
@@ -942,7 +1037,7 @@
   async function doCreate() {
     let r
     try {
-      r = await api('createRoom', { ttl: 10 })
+      r = await api('createRoom', { ttl: 30 })
     } catch (e) {
       return toast(e.message)
     }
@@ -1114,7 +1209,7 @@
     let s
     if (!state.room.joined) s = '等待连接'
     else s = state.online ? '在线' : since(state.lastSeen)
-    if (state.room.ttl > 0) s += ' · 阅后即焚 ' + state.room.ttl + 's'
+    if (state.room.ttl > 0) s += ' · 阅后即焚 ' + fmtTtl(state.room.ttl)
     $('#chatSub').textContent = s
   }
 
@@ -1137,7 +1232,7 @@
         return
       }
       const fuse = $('#feedInner .fuse[data-mid="' + m.id + '"]')
-      if (fuse) fuse.textContent = '◈ ' + left + 's'
+      if (fuse) fuse.textContent = '◈ ' + fmtLeft(left)
       const node = $('#feedInner .msg[data-mid="' + m.id + '"]')
       if (node) node.classList.toggle('dying', left <= 3)
       if (state.viewingBid && m.bid === state.viewingBid) updateViewerFuse(m)
@@ -1200,7 +1295,7 @@
         const fuse = document.createElement('span')
         fuse.className = 'fuse'
         fuse.dataset.mid = m.id
-        fuse.textContent = '◈ ' + left + 's'
+        fuse.textContent = '◈ ' + fmtLeft(left)
         meta.appendChild(fuse)
       }
       if (left <= 3) wrap.classList.add('dying')
@@ -1268,7 +1363,7 @@
       return
     }
     const left = Math.max(0, Math.ceil((m.readAt + state.room.ttl * 1000 - Date.now()) / 1000))
-    $('#viewerFuse').textContent = left > 0 ? '◈ ' + left + 's 后焚毁' : ''
+    $('#viewerFuse').textContent = left > 0 ? '◈ ' + fmtLeft(left) + ' 后焚毁' : ''
   }
 
   function closeViewer() {
@@ -1412,9 +1507,10 @@
         '<div class="mb-title">会话设置</div>' +
           '<div class="mb-row" data-ttl="0">关闭阅后即焚<span class="v">' + (ttl === 0 ? '当前' : '') + '</span></div>' +
           '<div class="mb-row" data-ttl="5">5 秒<span class="v">' + (ttl === 5 ? '当前' : '') + '</span></div>' +
-          '<div class="mb-row" data-ttl="10">10 秒<span class="v">' + (ttl === 10 ? '当前' : '') + '</span></div>' +
           '<div class="mb-row" data-ttl="30">30 秒<span class="v">' + (ttl === 30 ? '当前' : '') + '</span></div>' +
-          '<div class="mb-row" data-ttl="60">1 分钟<span class="v">' + (ttl === 60 ? '当前' : '') + '</span></div>' +
+          '<div class="mb-row" data-ttl="600">10 分钟<span class="v">' + (ttl === 600 ? '当前' : '') + '</span></div>' +
+          '<div class="mb-row" data-ttl="1800">30 分钟<span class="v">' + (ttl === 1800 ? '当前' : '') + '</span></div>' +
+          '<div class="mb-row" data-ttl="3600">60 分钟<span class="v">' + (ttl === 3600 ? '当前' : '') + '</span></div>' +
           '<div class="mb-row" data-act="shot">发送截屏提醒<span class="v">›</span></div>' +
           '<div class="mb-row danger" data-act="leave">解除会话</div>' +
           '<div class="mb-cancel" data-act="cancel">取消</div>'
@@ -1428,7 +1524,7 @@
             state.room.ttl = v
             render()
             updateSub()
-            toast(v ? '阅后即焚 ' + v + ' 秒' : '已关闭阅后即焚')
+            toast(v ? '阅后即焚 ' + fmtTtl(v) : '已关闭阅后即焚')
           } catch (e) {
             toast(e.message)
           }
@@ -1601,6 +1697,11 @@
       state.token = ''
     }
   }
+
+  // 移动端要求先有用户手势才能出声：第一次点按任意位置时把音频上下文解锁
+  document.addEventListener('pointerdown', () => {
+    if (soundOn()) ensureAudio()
+  }, { once: true, capture: true })
 
   document.addEventListener('DOMContentLoaded', boot)
 })()

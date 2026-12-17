@@ -544,7 +544,7 @@ api.rooms = async (body, res, ctx) => {
 
 api.createRoom = async (body, res, ctx) => {
   if (ctx.user.status !== 'approved') return fail(res, '账号还在审核中', 403)
-  const ttl = Math.max(0, Math.min(600, Number(body.ttl) || 0))
+  const ttl = Math.max(0, Math.min(3600, Number(body.ttl) || 0))
   let code = makeCode()
   for (let i = 0; i < 5; i++) {
     const dup = Object.values(db.rooms).some(r => r.code === code)
@@ -693,7 +693,7 @@ api.burn = async (body, res, ctx) => {
 api.setTtl = async (body, res, ctx) => {
   const room = roomOf(body.roomId)
   if (!inRoom(room, ctx.user.id)) return fail(res, '无权访问', 403)
-  room.ttl = Math.max(0, Math.min(600, Number(body.ttl) || 0))
+  room.ttl = Math.max(0, Math.min(3600, Number(body.ttl) || 0))
   pushRoom(room, { type: 'ttl', roomId: room.id, ttl: room.ttl }, ctx.user.id)
   scheduleSave()
   ok(res, { ttl: room.ttl })
