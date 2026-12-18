@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>星轨合成 · StarForge</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='10' fill='%234ff0c8'/></svg>">
-<link rel="stylesheet" href="style.css?v=18">
+<link rel="stylesheet" href="style.css?v=19">
 </head>
 <body>
 
@@ -202,7 +202,6 @@
       <span>等待对方加入 · 配对码 <b id="waitCode"></b></span>
       <button id="btnCopy">复制</button>
     </div>
-
   </section>
 
   <!-- ───────────────────────── 审核面板 ───────────────────────── -->
@@ -225,33 +224,6 @@
     <img id="viewerImg" alt="">
   </div>
 
-  <!-- 入口指纹锁：广告结束后验证通过进入会话列表 -->
-  <div class="chatlock entrylock" id="entryLock" hidden>
-    <div class="lk-box">
-      <div class="lk-lock" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 4.5c-2.5 0-4.5 2-4.5 4.5v2.2c0 2.4-.5 4.4-1.6 6"></path>
-          <path d="M12 4.5c2.5 0 4.5 2 4.5 4.5v2.4c0 2.1-.3 3.9-.9 5.3"></path>
-          <path d="M12 8.2c1.3 0 2.3 1 2.3 2.3v2.3c0 2.5-.5 4.6-1.5 6.2"></path>
-          <path d="M9.7 10.5a2.3 2.3 0 0 1 4.6 0"></path>
-          <path d="M8.2 19.2c1-1.8 1.5-3.8 1.5-6.4v-2.3"></path>
-          <path d="M5.5 5.2C3.9 6.7 3 8.7 3 11"></path>
-          <path d="M18.5 5.2C20.1 6.7 21 8.7 21 11"></path>
-        </svg>
-      </div>
-      <div class="lk-title">验证身份</div>
-      <div class="lk-sub">验证后进入会话列表</div>
-      <button class="auth-btn lk-bio" id="lkBio" type="button">面容 / 指纹解锁</button>
-      <div class="lk-passwrap" id="lkPassWrap" hidden>
-        <input class="inp lk-pass" id="lkPass" type="password" placeholder="登录密码" autocomplete="current-password">
-        <button class="lk-go" id="lkGo" type="button">密码解锁</button>
-      </div>
-      <div class="sheet-err" id="lkErr"></div>
-      <div class="lk-switch" id="lkSwitch">切换密码解锁</div>
-      <div class="lk-tip">仅在本机验证，不保存生物特征<br>可在会话列表 ＋ 菜单开关</div>
-    </div>
-  </div>
-
   <div id="modal" class="modal">
     <div class="modal-box" id="modalBox"></div>
   </div>
@@ -259,6 +231,6 @@
 </div>
 
 <script src="nacl.js"></script>
-<script src="app.js?v=18"></script>
+<script src="app.js?v=19"></script>
 </body>
 </html>

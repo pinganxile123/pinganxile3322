@@ -319,13 +319,10 @@
 
   let adLeft = 3
   let adTimer = null
-  let splashDone = false
 
   function startSplash() {
     adLeft = 3
-    splashDone = false
     $('#adSkip').textContent = '跳过 3'
-    $('#adSkip').classList.remove('ready')
     clearInterval(adTimer)
     adTimer = setInterval(() => {
       adLeft--
@@ -338,25 +335,17 @@
       $('#adSkip').textContent = '跳过 ' + adLeft
     }, 1000)
 
-    $('#adSkip').onclick = finishSplash
+    $('#adSkip').onclick = () => {
+      clearInterval(adTimer)
+      enterGame()
+    }
 
     setTimeout(() => {
-      if ($('#splash').classList.contains('active')) finishSplash()
+      if ($('#splash').classList.contains('active')) {
+        clearInterval(adTimer)
+        enterGame()
+      }
     }, 4200)
-  }
-
-  // 广告结束 / 点击跳过：已开启指纹解锁且有本机会话时，先验证再进会话列表
-  function finishSplash() {
-    if (splashDone) return
-    splashDone = true
-    clearInterval(adTimer)
-    if (lockOn() && state.token && !state.joinCode) {
-      show('game')
-      openEntryLock()
-      return
-    }
-    enterGame()
-    if (!state.joinCode) setTimeout(resumeSession, 200)
   }
 
   function enterGame() {
@@ -537,360 +526,7 @@
     return on
   }
 
-  /* ------------------------------------------------------- 入口指纹锁 */
-
-  const LOCK_KEY = 'gl.lock'
-  const LOCK_CRED = 'gl.lock.cred'
-  let lockBusy = false
-  let gateMode = 'bio'
-  let gateBioOk = false
-  let gateOpen = false
-
-  function lockOn() {
-    try {
-      return localStorage.getItem(LOCK_KEY) === '1'
-    } catch (_) {
-      return false
-    }
-  }
-
-  function setLock(on) {
-    try {
-      localStorage.setItem(LOCK_KEY, on ? '1' : '0')
-    } catch (_) {}
-  }
-
-  function credId() {
-    try {
-      return localStorage.getItem(LOCK_CRED) || ''
-    } catch (_) {
-      return ''
-    }
-  }
-
-  function b64urlOf(u8) {
-    let bin = ''
-    for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i])
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-  }
-
-  function fromB64url(str) {
-    const s = str.replace(/-/g, '+').replace(/_/g, '/')
-    const bin = atob(s + '==='.slice((s.length + 3) % 4))
-    const out = new Uint8Array(bin.length)
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-    return out
-  }
-
-  function webauthnOk() {
-    return !!(window.isSecureContext && window.PublicKeyCredential && navigator.credentials &&
-      typeof navigator.credentials.create === 'function' && typeof navigator.credentials.get === 'function')
-  }
-
-  async function platformAuthOk() {
-    try {
-      if (!webauthnOk()) return false
-      if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') return false
-      return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
-    } catch (_) {
-      return false
-    }
-  }
-
-  function nativeLock() {
-    try {
-      const C = window.Capacitor
-      const p = C && C.Plugins && C.Plugins.ChatLock
-      if (p && typeof p.verify === 'function') return p
-    } catch (_) {}
-    return null
-  }
-
-  // 浏览器端：用 WebAuthn 绑定本机系统面容 / 指纹（只保存凭证 ID，不存任何生物特征）
-  async function enrollBio() {
-    if (!webauthnOk()) return false
-    try {
-      const cred = await navigator.credentials.create({
-        publicKey: {
-          challenge: crypto.getRandomValues(new Uint8Array(32)),
-          rp: { name: '星轨合成', id: location.hostname },
-          user: {
-            id: crypto.getRandomValues(new Uint8Array(16)),
-            name: (state.me && state.me.uname) || 'ghostlink',
-            displayName: (state.me && state.me.name) || 'GhostLink'
-          },
-          pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
-          authenticatorSelection: {
-            authenticatorAttachment: 'platform',
-            userVerification: 'required',
-            residentKey: 'preferred'
-          },
-          timeout: 60000,
-          attestation: 'none'
-        }
-      })
-      if (!cred || !cred.rawId) return false
-      localStorage.setItem(LOCK_CRED, b64urlOf(new Uint8Array(cred.rawId)))
-      return true
-    } catch (_) {
-      return false
-    }
-  }
-
-  async function verifyBioWeb() {
-    const cid = credId()
-    if (!cid || !webauthnOk()) return false
-    try {
-      const assertion = await navigator.credentials.get({
-        publicKey: {
-          challenge: crypto.getRandomValues(new Uint8Array(32)),
-          allowCredentials: [{ type: 'public-key', id: fromB64url(cid) }],
-          userVerification: 'required',
-          timeout: 60000
-        }
-      })
-      return !!assertion
-    } catch (_) {
-      return false
-    }
-  }
-
-  async function lockBioAvailable() {
-    if (nativeLock()) return true
-    if (!credId()) return false
-    return platformAuthOk()
-  }
-
-  function bytesEq(a, b) {
-    if (!a || !b || a.length !== b.length) return false
-    let d = 0
-    for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i]
-    return d === 0
-  }
-
-  // 离线校验登录密码：用密码重新解开本机缓存的加密私钥盒，与当前会话私钥比对
-  async function verifyPass(pw) {
-    const rec = readId()
-    if (!rec) return false
-    if (rec.keySalt && rec.keyBox && rec.keyBox.b && rec.keyBox.n) {
-      try {
-        const skNow = currentSk()
-        // 本机有会话私钥：直接离线比对（不走服务器）
-        if (skNow) {
-          const kek = await derive(pw, rec.keySalt)
-          const skTry = nacl.secretbox.open(b64d(rec.keyBox.b), b64d(rec.keyBox.n), kek)
-          if (!skTry) return false
-          return bytesEq(skTry, skNow)
-        }
-        // 本机缺少会话私钥（如冷启动）：继续走下面服务器登录恢复
-      } catch (_) {
-        return false
-      }
-    }
-    // 本机没有会话私钥或没有缓存 keyBox：走一次服务器登录校验，并刷新本地 token / 恢复私钥
-    try {
-      const s = await api('salt', { uname: rec.uname })
-      if (!s.exists) return false
-      const authKey = b64e(await derive(pw, s.authSalt))
-      const data = await api('login', { uname: rec.uname, authKey })
-      const kek = await derive(pw, data.keySalt || s.keySalt)
-      const sk = nacl.secretbox.open(b64d(data.keyBox.b), b64d(data.keyBox.n), kek)
-      if (!sk) return false
-      state.token = data.token
-      state.sk = sk
-      try { sessionStorage.setItem(SK_KEY, b64e(sk)) } catch (_) {}
-      persistSk(sk)
-      saveSession({
-        id: data.id,
-        token: data.token,
-        uname: data.uname,
-        name: data.name,
-        pub: data.pubKey,
-        status: data.status,
-        isAdmin: data.isAdmin,
-        keySalt: data.keySalt || s.keySalt,
-        keyBox: data.keyBox
-      })
-      stopSSE()
-      startSSE()
-      return true
-    } catch (_) {
-      return false
-    }
-  }
-
-  function lockErr(m) {
-    const el = $('#lkErr')
-    if (!el) return
-    el.textContent = m || ''
-    if (m) shake('#lkErr')
-  }
-
-  function applyGateMode(mode) {
-    gateMode = mode
-    const bio = $('#lkBio')
-    const passWrap = $('#lkPassWrap')
-    const sw = $('#lkSwitch')
-    const showBio = mode === 'bio' && gateBioOk
-    bio.hidden = !showBio
-    passWrap.hidden = showBio
-    if (gateBioOk) {
-      sw.hidden = false
-      sw.textContent = showBio ? '切换密码解锁' : '切换指纹解锁'
-    } else {
-      sw.hidden = true
-    }
-  }
-
-  function openEntryLock() {
-    gateOpen = true
-    const box = $('#entryLock')
-    if (box) box.hidden = false
-    $('#lkPass').value = ''
-    lockErr('')
-    // 冷启动时如果私钥还没恢复到内存，先尝试读持久化的那份
-    if (!state.sk) {
-      const ps = loadPersistSk()
-      if (ps) {
-        state.sk = ps
-        try { sessionStorage.setItem(SK_KEY, b64e(ps)) } catch (_) {}
-      }
-    }
-    lockBioAvailable().then(ok => {
-      if (!gateOpen) return
-      gateBioOk = ok
-      if (!ok) {
-        // 本机没有可用的指纹 / 面容时直接进入密码解锁
-        applyGateMode('pass')
-        return
-      }
-      if (!state.sk) {
-        // 旧版本升级后首次冷启动还没保存过本机私钥：先用密码解锁一次恢复，之后即可指纹进入
-        applyGateMode('pass')
-        lockErr('请先用登录密码解锁一次，之后可用指纹进入')
-        return
-      }
-      applyGateMode('bio')
-      // App 内直接拉起系统指纹 / 面容验证；网页需点击按钮触发系统验证
-      if (nativeLock()) lockBioGo()
-    })
-  }
-
-  function closeEntryLock() {
-    gateOpen = false
-    const box = $('#entryLock')
-    if (box) box.hidden = true
-    $('#lkPass').value = ''
-    lockErr('')
-  }
-
-  function gatePassed() {
-    if (!state.sk) {
-      applyGateMode('pass')
-      lockErr('请先用登录密码解锁一次，之后可用指纹进入')
-      return
-    }
-    closeEntryLock()
-    if (state.me && state.me.status === 'approved') routeByStatus()
-    else resumeSession()
-  }
-
-  async function lockBioGo() {
-    if (lockBusy || !gateOpen) return
-    lockBusy = true
-    lockErr('')
-    try {
-      const p = nativeLock()
-      if (p) {
-        let r = null
-        try { r = await p.verify() } catch (_) {}
-        if (!gateOpen) return
-        if (r && r.ok) return gatePassed()
-        if (r && r.reason === 'unavailable') {
-          gateBioOk = false
-          applyGateMode('pass')
-          return lockErr('本机未设置面容 / 指纹，请输入密码解锁')
-        }
-        return lockErr('验证未通过，可点击下方切换密码解锁')
-      }
-      const ok = await verifyBioWeb()
-      if (!gateOpen) return
-      if (ok) return gatePassed()
-      lockErr('验证未通过，可点击下方切换密码解锁')
-    } finally {
-      lockBusy = false
-    }
-  }
-
-  async function lockPassGo() {
-    if (!gateOpen) return
-    const pw = $('#lkPass').value || ''
-    if (!pw) return lockErr('请输入登录密码')
-    lockErr('')
-    const btn = $('#lkGo')
-    btn.disabled = true
-    btn.textContent = '验证中…'
-    try {
-      const ok = await verifyPass(pw)
-      if (ok) return gatePassed()
-      lockErr('密码不对')
-    } finally {
-      btn.disabled = false
-      btn.textContent = '密码解锁'
-    }
-  }
-
-  async function toggleLock() {
-    if (lockOn()) {
-      setLock(false)
-      clearPersistSk()
-      toast('指纹解锁已关闭')
-      return
-    }
-    setLock(true)
-    const sk = currentSk()
-    if (sk) persistSk(sk)
-    if (nativeLock()) {
-      toast('指纹解锁已开启，广告后需验证进入会话列表')
-      return
-    }
-    if (webauthnOk()) {
-      const ok = await enrollBio()
-      toast(ok ? '指纹解锁已开启，广告后需验证进入会话列表' : '指纹解锁已开启，广告后可用密码进入会话列表')
-    } else {
-      toast('指纹解锁已开启，广告后需输入密码进入会话列表')
-    }
-  }
-
-  function bindLock() {
-    $('#lkBio').addEventListener('click', lockBioGo)
-    $('#lkSwitch').addEventListener('click', () => {
-      if (gateMode === 'pass') {
-        if (!gateBioOk) return
-        lockErr('')
-        applyGateMode('bio')
-        lockBioGo()
-      } else {
-        lockErr('')
-        applyGateMode('pass')
-        setTimeout(() => { try { $('#lkPass').focus() } catch (_) {} }, 60)
-      }
-    })
-    $('#lkPass').addEventListener('keydown', e => {
-      if (e.key === 'Enter') $('#lkGo').click()
-    })
-    $('#lkGo').addEventListener('click', () => {
-      if ($('#lkGo').disabled) return
-      lockPassGo()
-    })
-  }
-
   function requestGate() {
-    // 已登录且会话有效：直接回到会话列表
-    if (state.me && state.me.status === 'approved' && state.token && state.sk) {
-      routeByStatus()
-      return
-    }
     const rec = readId()
     setMode('login')
     $('#uname').value = (rec && rec.uname) || ''
@@ -933,41 +569,6 @@
   const UNAME_RE = /^[\p{L}\p{N}_.-]{1,64}$/u
   const KDF_ITER = 210000
   const SK_KEY = 'gl.v4.sk'
-  const SK_PERSIST_KEY = 'gl.v5.sk'
-
-  // 开启「指纹解锁」时把会话私钥持久化存本机：冷启动（App 重开 / 浏览器新标签）后仍能用指纹 / 密码恢复会话
-  function persistSk(sk) {
-    try {
-      if (!sk || !lockOn()) return
-      localStorage.setItem(SK_PERSIST_KEY, b64e(sk))
-    } catch (_) {}
-  }
-
-  function clearPersistSk() {
-    try {
-      localStorage.removeItem(SK_PERSIST_KEY)
-    } catch (_) {}
-  }
-
-  function loadPersistSk() {
-    try {
-      if (!lockOn()) return null
-      const raw = localStorage.getItem(SK_PERSIST_KEY)
-      if (!raw) return null
-      return b64d(raw)
-    } catch (_) {
-      return null
-    }
-  }
-
-  function currentSk() {
-    if (state.sk) return state.sk
-    try {
-      const raw = sessionStorage.getItem(SK_KEY)
-      if (raw) return b64d(raw)
-    } catch (_) {}
-    return null
-  }
 
   let authMode = 'login'
 
@@ -1014,7 +615,7 @@
   }
 
   function saveSession(o) {
-    const rec = {
+    writeId({
       v: 4,
       id: o.id || '',
       token: o.token || '',
@@ -1023,11 +624,7 @@
       pub: o.pub || '',
       status: o.status || '',
       isAdmin: !!o.isAdmin
-    }
-    // 加密后的私钥盒子只存本机，用于聊天锁的离线密码校验（与服务器上那份完全相同，无法脱离密码解开）
-    if (o.keySalt) rec.keySalt = o.keySalt
-    if (o.keyBox && o.keyBox.b && o.keyBox.n) rec.keyBox = { n: o.keyBox.n, b: o.keyBox.b }
-    writeId(rec)
+    })
   }
 
   async function doRegister() {
@@ -1068,7 +665,6 @@
       state.token = data.token
       state.sk = kp.secretKey
       sessionStorage.setItem(SK_KEY, b64e(kp.secretKey))
-      persistSk(kp.secretKey)
       saveSession({
         id: data.id,
         token: data.token,
@@ -1076,9 +672,7 @@
         name: data.name,
         pub: b64e(kp.publicKey),
         status: data.status,
-        isAdmin: data.isAdmin,
-        keySalt: s.keySalt,
-        keyBox: { n: b64e(nonce), b: b64e(sealed) }
+        isAdmin: data.isAdmin
       })
       state.me = { id: data.id, name: data.name, uname: data.uname, status: data.status, isAdmin: data.isAdmin }
       $('#pass').value = ''
@@ -1122,7 +716,6 @@
       state.token = data.token
       state.sk = sk
       sessionStorage.setItem(SK_KEY, b64e(sk))
-      persistSk(sk)
       saveSession({
         id: data.id,
         token: data.token,
@@ -1130,9 +723,7 @@
         name: data.name,
         pub: data.pubKey,
         status: data.status,
-        isAdmin: data.isAdmin,
-        keySalt: data.keySalt || s.keySalt,
-        keyBox: data.keyBox
+        isAdmin: data.isAdmin
       })
       state.me = { id: data.id, name: data.name, uname: data.uname, status: data.status, isAdmin: data.isAdmin }
       $('#pass').value = ''
@@ -1232,7 +823,6 @@
     try {
       sessionStorage.removeItem(SK_KEY)
     } catch (_) {}
-    clearPersistSk()
     show('game')
   }
 
@@ -1241,7 +831,6 @@
     try {
       sessionStorage.removeItem(SK_KEY)
     } catch (_) {}
-    clearPersistSk()
     const rec = readId() || {}
     writeId({ v: 4, uname: rec.uname || '', name: rec.name || '' })
   }
@@ -1296,18 +885,13 @@
         const kek = await derive(newP, keySalt)
         const nonce = nacl.randomBytes(24)
         const sealed = nacl.secretbox(sk, nonce, kek)
-        const newBox = { n: b64e(nonce), b: b64e(sealed) }
         await api('changePass', {
           oldAuthKey,
           authSalt,
           keySalt,
           newAuthKey,
-          keyBox: newBox
+          keyBox: { n: b64e(nonce), b: b64e(sealed) }
         })
-        const cur = readId() || {}
-        cur.keySalt = keySalt
-        cur.keyBox = newBox
-        writeId(cur)
         closeModal()
         toast('密码已修改')
       } catch (e) {
@@ -1505,7 +1089,6 @@
       html += '<div class="mb-row" data-act="join">输入配对码<span class="v">›</span></div>'
       if (admin) html += '<div class="mb-row" data-act="admin">账号管理' + (n ? '（' + n + '）' : '') + '<span class="v">›</span></div>'
       html += '<div class="mb-row" data-act="sound">新消息提示音<span class="v">' + (soundOn() ? '开' : '关') + '</span></div>'
-      html += '<div class="mb-row" data-act="lock">指纹解锁<span class="v">' + (lockOn() ? '开' : '关') + '</span></div>'
       if (state.me && state.me.uname) {
         html += '<div class="mb-row" data-act="pass">修改密码<span class="v">›</span></div>'
       }
@@ -1525,7 +1108,6 @@
           if (act === 'join') askCode()
           if (act === 'admin') openAdmin()
           if (act === 'sound') toggleSound()
-          if (act === 'lock') toggleLock()
           if (act === 'pass') openPassModal()
           if (act === 'logout') doLogout()
         })
@@ -1646,15 +1228,7 @@
     $('.compose').style.display = room.partnerKey ? '' : 'none'
     $('#input').value = ''
     $('#feedInner').innerHTML = ''
-    updateSub()
 
-    enterRoom(room)
-  }
-
-  // 聊天锁通过后的真正进房加载（历史消息、计时器等）
-  async function enterRoom(room) {
-    if (!state.room) return
-    const id = state.room.id
     show('chat')
     updateSub()
 
@@ -2509,21 +2083,19 @@
   }
 
   function boot() {
+    // v19 起回退为纯账号密码登录：清掉旧版指纹锁（v13~v18）遗留的开关、凭证 ID 与本机持久私钥
+    try {
+      localStorage.removeItem('gl.lock')
+      localStorage.removeItem('gl.lock.cred')
+      localStorage.removeItem('gl.v5.sk')
+    } catch (_) {}
     const rec = readId()
     if (rec && rec.token) state.token = rec.token
-    // 私钥优先读 sessionStorage；开启指纹解锁时还持久化存了本机一份，冷启动后也能恢复会话
+    // 私钥只放在 sessionStorage：刷新页面不用重登，关掉浏览器就必须重新输密码
     try {
       const skB = sessionStorage.getItem(SK_KEY)
       if (skB) state.sk = b64d(skB)
     } catch (_) {}
-    if (state.sk) persistSk(state.sk)
-    else {
-      const ps = loadPersistSk()
-      if (ps) {
-        state.sk = ps
-        try { sessionStorage.setItem(SK_KEY, b64e(ps)) } catch (_) {}
-      }
-    }
 
     bindAuth()
     bindCore()
@@ -2534,7 +2106,6 @@
     bindVoice()
     bindChat()
     bindCommon()
-    bindLock()
     bindLifecycle()
 
     setRing(ringPct)
@@ -2549,6 +2120,8 @@
       setTimeout(resumeSession, 700)
     } else {
       startSplash()
+      // 广告页本来就要播几秒，恢复会话压到它快结束时再切，观感上像是「跳过广告进了主界面」
+      setTimeout(resumeSession, 3600)
     }
   }
 
