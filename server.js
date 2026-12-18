@@ -508,6 +508,30 @@ api.login = async (body, res) => {
   })
 }
 
+api.changePass = async (body, res, ctx) => {
+  const u = ctx.user
+  if (!u.uname || !u.authVerifier) return fail(res, '这个账号不支持修改密码')
+  const oldKey = String(body.oldAuthKey || '')
+  if (!AUTH_KEY_RE.test(oldKey) || !checkVerifier(oldKey, u.authVerifier)) {
+    return fail(res, '原密码不对', 403)
+  }
+  const newKey = String(body.newAuthKey || '')
+  if (!AUTH_KEY_RE.test(newKey)) return fail(res, '新密码摘要格式不对')
+  const authSalt = String(body.authSalt || '')
+  const keySalt = String(body.keySalt || '')
+  if (!/^[0-9a-f]{32}$/.test(authSalt) || !/^[0-9a-f]{32}$/.test(keySalt)) {
+    return fail(res, '盐值格式不对，请重新打开页面')
+  }
+  const keyBox = body.keyBox || {}
+  if (!keyBox.b || !keyBox.n) return fail(res, '缺少密钥托管数据')
+  u.authSalt = authSalt
+  u.keySalt = keySalt
+  u.authVerifier = makeVerifier(newKey)
+  u.keyBox = { n: String(keyBox.n), b: String(keyBox.b) }
+  scheduleSave()
+  ok(res, null)
+}
+
 api.logout = async (body, res, ctx) => {
   ctx.user.tokenHash = ''
   scheduleSave()
@@ -920,6 +944,7 @@ const ROUTES = {
   salt: { fn: api.salt, auth: false },
   login: { fn: api.login, auth: false },
   logout: { fn: api.logout, auth: true },
+  changePass: { fn: api.changePass, auth: true },
   me: { fn: api.me, auth: true },
   heartbeat: { fn: api.heartbeat, auth: true },
   rooms: { fn: api.rooms, auth: true },

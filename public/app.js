@@ -831,6 +831,75 @@
     writeId({ v: 4, uname: rec.uname || '', name: rec.name || '' })
   }
 
+  function openPassModal() {
+    modal(
+      '<div class="mb-title">修改密码</div>' +
+      '<label class="auth-field"><span>原密码</span><input id="pwOld" type="password" autocomplete="current-password"></label>' +
+      '<label class="auth-field"><span>新密码</span><input id="pwNew" type="password" autocomplete="new-password"></label>' +
+      '<label class="auth-field"><span>确认新密码</span><input id="pwNew2" type="password" autocomplete="new-password"></label>' +
+      '<div class="sheet-err" id="pwErr"></div>' +
+      '<button class="auth-btn" id="pwGo" type="button">确认修改</button>' +
+      '<div class="mb-cancel" id="pwCancel">取消</div>'
+    )
+    const err = m => {
+      const el = $('#pwErr')
+      el.textContent = m || ''
+      if (m) shake('#pwErr')
+    }
+    $('#pwCancel').onclick = closeModal
+    $('#pwOld').focus()
+    let busy = false
+    $('#pwGo').onclick = async () => {
+      if (busy) return
+      const oldP = $('#pwOld').value || ''
+      const newP = $('#pwNew').value || ''
+      const newP2 = $('#pwNew2').value || ''
+      if (!oldP) return err('请输入原密码')
+      if (!newP.trim()) return err('请输入新密码')
+      if (newP !== newP2) return err('两次输入的新密码不一致')
+      const sk = state.sk || (() => {
+        try {
+          const raw = sessionStorage.getItem(SK_KEY)
+          return raw ? b64d(raw) : null
+        } catch (_) { return null }
+      })()
+      if (!sk) return err('会话私钥缺失，请重新登录后再改')
+      busy = true
+      const btn = $('#pwGo')
+      btn.disabled = true
+      btn.textContent = '正在修改…'
+      try {
+        const salt = await api('salt', { uname: state.me.uname })
+        const oldAuthKey = b64e(await derive(oldP, salt.authSalt))
+        const randHex = () => {
+          const b = nacl.randomBytes(16)
+          return Array.from(b).map(x => x.toString(16).padStart(2, '0')).join('')
+        }
+        const authSalt = randHex()
+        const keySalt = randHex()
+        const newAuthKey = b64e(await derive(newP, authSalt))
+        const kek = await derive(newP, keySalt)
+        const nonce = nacl.randomBytes(24)
+        const sealed = nacl.secretbox(sk, nonce, kek)
+        await api('changePass', {
+          oldAuthKey,
+          authSalt,
+          keySalt,
+          newAuthKey,
+          keyBox: { n: b64e(nonce), b: b64e(sealed) }
+        })
+        closeModal()
+        toast('密码已修改')
+      } catch (e) {
+        err(e.message)
+        btn.disabled = false
+        btn.textContent = '确认修改'
+      } finally {
+        busy = false
+      }
+    }
+  }
+
   async function doLogout() {
     if (state.token) {
       try {
@@ -1016,6 +1085,9 @@
       html += '<div class="mb-row" data-act="join">输入配对码<span class="v">›</span></div>'
       if (admin) html += '<div class="mb-row" data-act="admin">账号管理' + (n ? '（' + n + '）' : '') + '<span class="v">›</span></div>'
       html += '<div class="mb-row" data-act="sound">新消息提示音<span class="v">' + (soundOn() ? '开' : '关') + '</span></div>'
+      if (state.me && state.me.uname) {
+        html += '<div class="mb-row" data-act="pass">修改密码<span class="v">›</span></div>'
+      }
       if (state.me) {
         const who = state.me.uname ? '@' + state.me.uname : state.me.name
         html += '<div class="mb-row" data-act="logout">退出登录<span class="v">' + who + '</span></div>'
@@ -1032,6 +1104,7 @@
           if (act === 'join') askCode()
           if (act === 'admin') openAdmin()
           if (act === 'sound') toggleSound()
+          if (act === 'pass') openPassModal()
           if (act === 'logout') doLogout()
         })
       })
