@@ -350,7 +350,7 @@
     if (splashDone) return
     splashDone = true
     clearInterval(adTimer)
-    if (lockOn() && state.token && state.sk && !state.joinCode) {
+    if (lockOn() && state.token && !state.joinCode) {
       show('game')
       openEntryLock()
       return
@@ -674,23 +674,20 @@
     if (!rec) return false
     if (rec.keySalt && rec.keyBox && rec.keyBox.b && rec.keyBox.n) {
       try {
-        const kek = await derive(pw, rec.keySalt)
-        const skTry = nacl.secretbox.open(b64d(rec.keyBox.b), b64d(rec.keyBox.n), kek)
-        if (!skTry) return false
-        let skNow = state.sk
-        if (!skNow) {
-          try {
-            const raw = sessionStorage.getItem(SK_KEY)
-            if (raw) skNow = b64d(raw)
-          } catch (_) {}
+        const skNow = currentSk()
+        // 本机有会话私钥：直接离线比对（不走服务器）
+        if (skNow) {
+          const kek = await derive(pw, rec.keySalt)
+          const skTry = nacl.secretbox.open(b64d(rec.keyBox.b), b64d(rec.keyBox.n), kek)
+          if (!skTry) return false
+          return bytesEq(skTry, skNow)
         }
-        if (!skNow) return false
-        return bytesEq(skTry, skNow)
+        // 本机缺少会话私钥（如冷启动）：继续走下面服务器登录恢复
       } catch (_) {
         return false
       }
     }
-    // 旧会话本机没有缓存 keyBox：走一次服务器登录校验，并刷新本地 token
+    // 本机没有会话私钥或没有缓存 keyBox：走一次服务器登录校验，并刷新本地 token / 恢复私钥
     try {
       const s = await api('salt', { uname: rec.uname })
       if (!s.exists) return false
@@ -702,6 +699,7 @@
       state.token = data.token
       state.sk = sk
       try { sessionStorage.setItem(SK_KEY, b64e(sk)) } catch (_) {}
+      persistSk(sk)
       saveSession({
         id: data.id,
         token: data.token,
@@ -750,12 +748,26 @@
     if (box) box.hidden = false
     $('#lkPass').value = ''
     lockErr('')
+    // 冷启动时如果私钥还没恢复到内存，先尝试读持久化的那份
+    if (!state.sk) {
+      const ps = loadPersistSk()
+      if (ps) {
+        state.sk = ps
+        try { sessionStorage.setItem(SK_KEY, b64e(ps)) } catch (_) {}
+      }
+    }
     lockBioAvailable().then(ok => {
       if (!gateOpen) return
       gateBioOk = ok
       if (!ok) {
         // 本机没有可用的指纹 / 面容时直接进入密码解锁
         applyGateMode('pass')
+        return
+      }
+      if (!state.sk) {
+        // 旧版本升级后首次冷启动还没保存过本机私钥：先用密码解锁一次恢复，之后即可指纹进入
+        applyGateMode('pass')
+        lockErr('请先用登录密码解锁一次，之后可用指纹进入')
         return
       }
       applyGateMode('bio')
@@ -773,6 +785,11 @@
   }
 
   function gatePassed() {
+    if (!state.sk) {
+      applyGateMode('pass')
+      lockErr('请先用登录密码解锁一次，之后可用指纹进入')
+      return
+    }
     closeEntryLock()
     if (state.me && state.me.status === 'approved') routeByStatus()
     else resumeSession()
@@ -826,10 +843,13 @@
   async function toggleLock() {
     if (lockOn()) {
       setLock(false)
+      clearPersistSk()
       toast('指纹解锁已关闭')
       return
     }
     setLock(true)
+    const sk = currentSk()
+    if (sk) persistSk(sk)
     if (nativeLock()) {
       toast('指纹解锁已开启，广告后需验证进入会话列表')
       return
@@ -913,6 +933,41 @@
   const UNAME_RE = /^[\p{L}\p{N}_.-]{1,64}$/u
   const KDF_ITER = 210000
   const SK_KEY = 'gl.v4.sk'
+  const SK_PERSIST_KEY = 'gl.v5.sk'
+
+  // 开启「指纹解锁」时把会话私钥持久化存本机：冷启动（App 重开 / 浏览器新标签）后仍能用指纹 / 密码恢复会话
+  function persistSk(sk) {
+    try {
+      if (!sk || !lockOn()) return
+      localStorage.setItem(SK_PERSIST_KEY, b64e(sk))
+    } catch (_) {}
+  }
+
+  function clearPersistSk() {
+    try {
+      localStorage.removeItem(SK_PERSIST_KEY)
+    } catch (_) {}
+  }
+
+  function loadPersistSk() {
+    try {
+      if (!lockOn()) return null
+      const raw = localStorage.getItem(SK_PERSIST_KEY)
+      if (!raw) return null
+      return b64d(raw)
+    } catch (_) {
+      return null
+    }
+  }
+
+  function currentSk() {
+    if (state.sk) return state.sk
+    try {
+      const raw = sessionStorage.getItem(SK_KEY)
+      if (raw) return b64d(raw)
+    } catch (_) {}
+    return null
+  }
 
   let authMode = 'login'
 
@@ -1013,6 +1068,7 @@
       state.token = data.token
       state.sk = kp.secretKey
       sessionStorage.setItem(SK_KEY, b64e(kp.secretKey))
+      persistSk(kp.secretKey)
       saveSession({
         id: data.id,
         token: data.token,
@@ -1066,6 +1122,7 @@
       state.token = data.token
       state.sk = sk
       sessionStorage.setItem(SK_KEY, b64e(sk))
+      persistSk(sk)
       saveSession({
         id: data.id,
         token: data.token,
@@ -1175,6 +1232,7 @@
     try {
       sessionStorage.removeItem(SK_KEY)
     } catch (_) {}
+    clearPersistSk()
     show('game')
   }
 
@@ -1183,6 +1241,7 @@
     try {
       sessionStorage.removeItem(SK_KEY)
     } catch (_) {}
+    clearPersistSk()
     const rec = readId() || {}
     writeId({ v: 4, uname: rec.uname || '', name: rec.name || '' })
   }
@@ -2452,11 +2511,19 @@
   function boot() {
     const rec = readId()
     if (rec && rec.token) state.token = rec.token
-    // 私钥只放在 sessionStorage：刷新页面不用重登，关掉浏览器就必须重新输密码
+    // 私钥优先读 sessionStorage；开启指纹解锁时还持久化存了本机一份，冷启动后也能恢复会话
     try {
       const skB = sessionStorage.getItem(SK_KEY)
       if (skB) state.sk = b64d(skB)
     } catch (_) {}
+    if (state.sk) persistSk(state.sk)
+    else {
+      const ps = loadPersistSk()
+      if (ps) {
+        state.sk = ps
+        try { sessionStorage.setItem(SK_KEY, b64e(ps)) } catch (_) {}
+      }
+    }
 
     bindAuth()
     bindCore()
