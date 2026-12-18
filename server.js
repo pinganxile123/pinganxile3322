@@ -251,6 +251,17 @@ function pushRoom(room, payload, exceptUid) {
   })
 }
 
+// 踢下线：先推一条状态，再把该用户所有 SSE 长连接关掉
+function kickUser(uid, payload) {
+  if (payload) push(uid, payload)
+  const set = streams.get(uid)
+  if (!set) return
+  for (const res of set) {
+    try { res.end() } catch (_) {}
+  }
+  streams.delete(uid)
+}
+
 /* 阅后即焚兜底：客户端读完可能直接杀进程，来不及 POST /api/burn。
  * 服务端按 readAt + ttl 自行清理，保证密文不会无限期留在磁盘上。 */
 function sweepBurns() {
@@ -473,6 +484,9 @@ api.login = async (body, res) => {
   }
 
   loginFails.delete(uname)
+
+  if (u.status === 'banned') return fail(res, '账号已被禁用，请联系管理员', 403)
+  if (u.status === 'rejected') return fail(res, '账号已被拒绝', 403)
 
   const token = rid(24)
   u.tokenHash = hashToken(token)
@@ -742,6 +756,94 @@ api.approve = async (body, res, ctx) => {
   ok(res, { id: target.id, status: target.status })
 }
 
+api.users = async (body, res, ctx) => {
+  if (!ctx.user.isAdmin) return fail(res, '仅管理员可操作', 403)
+  const roomCount = {}
+  for (const rid in db.rooms) {
+    ;(db.rooms[rid].members || []).forEach(uid => {
+      roomCount[uid] = (roomCount[uid] || 0) + 1
+    })
+  }
+  const order = { pending: 0, approved: 1, banned: 2, rejected: 3 }
+  const list = Object.values(db.users)
+    // 没有 uname 的是改版前的老记录，没有密码永远登不进来，不占列表
+    .filter(u => u.uname)
+    .map(u => ({
+      id: u.id,
+      uname: u.uname,
+      name: u.name,
+      status: u.status || 'approved',
+      isAdmin: !!u.isAdmin,
+      createdAt: u.createdAt || 0,
+      lastSeen: u.lastSeen || 0,
+      online: isOnline(u.id),
+      rooms: roomCount[u.id] || 0,
+      self: u.id === ctx.user.id
+    }))
+    .sort((a, b) => (order[a.status] - order[b.status]) || (b.createdAt - a.createdAt))
+  ok(res, list)
+}
+
+api.setBan = async (body, res, ctx) => {
+  if (!ctx.user.isAdmin) return fail(res, '仅管理员可操作', 403)
+  const target = db.users[body.id]
+  if (!target || !target.uname) return fail(res, '账号不存在')
+  if (target.id === ctx.user.id) return fail(res, '不能操作当前登录账号')
+  const ban = body.ban !== false
+  if (ban) {
+    if (target.isAdmin) {
+      const others = Object.values(db.users).filter(u =>
+        u.isAdmin && u.uname && u.status === 'approved' && u.id !== target.id)
+      if (!others.length) return fail(res, '不能禁用最后一个管理员')
+    }
+    target.status = 'banned'
+    target.tokenHash = ''
+    kickUser(target.id, { type: 'status', status: 'banned' })
+  } else {
+    target.status = 'approved'
+  }
+  scheduleSave()
+  ok(res, { id: target.id, status: target.status })
+}
+
+api.setAdmin = async (body, res, ctx) => {
+  if (!ctx.user.isAdmin) return fail(res, '仅管理员可操作', 403)
+  const target = db.users[body.id]
+  if (!target || !target.uname) return fail(res, '账号不存在')
+  const make = body.admin !== false
+  if (!make && target.id === ctx.user.id) return fail(res, '不能取消自己的管理员身份')
+  target.isAdmin = make
+  scheduleSave()
+  ok(res, { id: target.id, isAdmin: !!target.isAdmin })
+}
+
+api.removeUser = async (body, res, ctx) => {
+  if (!ctx.user.isAdmin) return fail(res, '仅管理员可操作', 403)
+  const target = db.users[body.id]
+  if (!target || !target.uname) return fail(res, '账号不存在')
+  if (target.id === ctx.user.id) return fail(res, '不能删除当前登录账号')
+  if (target.isAdmin) {
+    const others = Object.values(db.users).filter(u =>
+      u.isAdmin && u.uname && u.status === 'approved' && u.id !== target.id)
+    if (!others.length) return fail(res, '不能删除最后一个管理员')
+  }
+  // 账号参与的所有会话一并清理（消息与图片密文物理删除），并通知对方
+  for (const rid in db.rooms) {
+    const room = db.rooms[rid]
+    if ((room.members || []).indexOf(target.id) < 0) continue
+    ;(db.msgs[rid] || []).forEach(m => m.bid && blobDel(m.bid))
+    delete db.msgs[rid]
+    delete db.rooms[rid]
+    room.members.forEach(uid => {
+      if (uid !== target.id) push(uid, { type: 'leave', roomId: rid })
+    })
+  }
+  delete db.users[target.id]
+  kickUser(target.id, { type: 'status', status: 'deleted' })
+  scheduleSave()
+  ok(res, null)
+}
+
 api.online = async (body, res, ctx) => {
   const room = roomOf(body.roomId)
   if (!inRoom(room, ctx.user.id)) return fail(res, '无权访问', 403)
@@ -834,6 +936,10 @@ const ROUTES = {
   notice: { fn: api.notice, auth: true },
   pending: { fn: api.pending, auth: true },
   approve: { fn: api.approve, auth: true },
+  users: { fn: api.users, auth: true },
+  setBan: { fn: api.setBan, auth: true },
+  setAdmin: { fn: api.setAdmin, auth: true },
+  removeUser: { fn: api.removeUser, auth: true },
   online: { fn: api.online, auth: true }
 }
 
@@ -843,6 +949,10 @@ function handleStream(req, res, url) {
   if (!user) {
     res.writeHead(401, { 'content-type': 'text/plain' })
     return res.end('unauthorized')
+  }
+  if (user.status === 'banned' || user.status === 'rejected') {
+    res.writeHead(403, { 'content-type': 'text/plain' })
+    return res.end('forbidden')
   }
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -917,6 +1027,7 @@ const server = http.createServer(async (req, res) => {
       const user = userByToken(token)
       if (!user) return fail(res, '登录已失效', 401)
       if (user.status === 'rejected') return fail(res, '账号已被拒绝', 403)
+      if (user.status === 'banned') return fail(res, '账号已被禁用，请联系管理员', 403)
       ctx.user = user
     }
 

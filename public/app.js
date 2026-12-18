@@ -937,6 +937,10 @@
           state.me = me
           routeByStatus()
         })
+      } else if (d.status === 'banned' || d.status === 'deleted') {
+        clearSession()
+        goLock()
+        toast(d.status === 'banned' ? '账号已被禁用' : '账号已被删除')
       }
     }
   }
@@ -1010,7 +1014,7 @@
       let html = '<div class="mb-title">新建会话</div>'
       html += '<div class="mb-row" data-act="create">生成配对码<span class="v">›</span></div>'
       html += '<div class="mb-row" data-act="join">输入配对码<span class="v">›</span></div>'
-      if (admin) html += '<div class="mb-row" data-act="admin">注册审核' + (n ? '（' + n + '）' : '') + '<span class="v">›</span></div>'
+      if (admin) html += '<div class="mb-row" data-act="admin">账号管理' + (n ? '（' + n + '）' : '') + '<span class="v">›</span></div>'
       html += '<div class="mb-row" data-act="sound">新消息提示音<span class="v">' + (soundOn() ? '开' : '关') + '</span></div>'
       if (state.me) {
         const who = state.me.uname ? '@' + state.me.uname : state.me.name
@@ -1550,41 +1554,157 @@
     })
   }
 
-  /* ------------------------------------------------------- 审核 */
+  /* ------------------------------------------------------- 账号管理 */
+
+  function escHtml(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]))
+  }
+
+  function fmtDate(ts) {
+    if (!ts) return '—'
+    const d = new Date(ts)
+    const p = n => String(n).padStart(2, '0')
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+  }
+
+  const STATUS_TEXT = { approved: '正常', pending: '待审核', banned: '已禁用', rejected: '已拒绝' }
+
+  function adminRowHtml(u) {
+    const row = document.createElement('div')
+    row.className = 'pend-row'
+    const av = document.createElement('div')
+    av.className = 'av'
+    av.textContent = (u.name || u.uname || '?').slice(0, 1)
+    const main = document.createElement('div')
+    main.className = 'row-main'
+    const name = document.createElement('div')
+    name.className = 'row-name'
+    name.textContent = (u.name || u.uname) + (u.isAdmin ? ' · 管理员' : '') + (u.self ? '（我）' : '')
+    const sub = document.createElement('div')
+    sub.className = 'row-sub'
+    const bits = ['@' + u.uname, STATUS_TEXT[u.status] || u.status, fmtDate(u.createdAt)]
+    if (u.online) bits.push('在线')
+    if (u.rooms) bits.push(u.rooms + ' 个会话')
+    sub.textContent = bits.join(' · ')
+    main.appendChild(name)
+    main.appendChild(sub)
+    row.appendChild(av)
+    row.appendChild(main)
+
+    if (u.status === 'pending') {
+      const acts = document.createElement('div')
+      acts.className = 'pend-actions'
+      const pass = document.createElement('button')
+      pass.className = 'pass'
+      pass.textContent = '通过'
+      const no = document.createElement('button')
+      no.className = 'no'
+      no.textContent = '拒绝'
+      pass.onclick = ev => { ev.stopPropagation(); adminDecide(u, true, row) }
+      no.onclick = ev => { ev.stopPropagation(); adminDecide(u, false, row) }
+      acts.appendChild(pass)
+      acts.appendChild(no)
+      row.appendChild(acts)
+    } else {
+      const go = document.createElement('span')
+      go.className = 'adm-go'
+      go.textContent = '管理 ›'
+      row.appendChild(go)
+    }
+    row.onclick = () => openManage(u)
+    return row
+  }
 
   async function openAdmin() {
     show('admin')
+    await refreshAdmin()
+  }
+
+  async function refreshAdmin() {
     const body = $('#adminBody')
-    body.innerHTML = ''
     let list = []
     try {
-      list = await api('pending')
+      list = await api('users')
     } catch (e) {
       toast(e.message)
     }
+    body.innerHTML = ''
     $('#adminEmpty').classList.toggle('hide', list.length > 0)
-    list.forEach(u => {
-      const row = document.createElement('div')
-      row.className = 'pend-row'
-      row.innerHTML =
-        '<div class="av">' + (u.name || '?').slice(0, 1) + '</div>' +
-        '<div class="row-main"><div class="row-name"></div>' +
-        '<div class="row-sub">申请号 ' + u.tag + ' · ' + hhmm(u.at) + '</div></div>' +
-        '<div class="pend-actions"><button class="pass">通过</button><button class="no">拒绝</button></div>'
-      row.querySelector('.row-name').textContent = u.name
-      row.querySelector('.pass').onclick = () => decide(u.id, true, row)
-      row.querySelector('.no').onclick = () => decide(u.id, false, row)
-      body.appendChild(row)
+    list.forEach(u => body.appendChild(adminRowHtml(u)))
+    loadPending()
+  }
+
+  function openManage(u) {
+    if (u.self) return toast('这是当前登录账号')
+    const rows = []
+    if (u.status === 'pending' || u.status === 'rejected') {
+      rows.push('<div class="mb-row" data-m="approve">通过审核<span class="v">›</span></div>')
+    }
+    if (u.status === 'pending') {
+      rows.push('<div class="mb-row" data-m="reject">拒绝申请<span class="v">›</span></div>')
+    }
+    if (u.status === 'approved') {
+      rows.push('<div class="mb-row" data-m="ban">禁用账号<span class="v">›</span></div>')
+    }
+    if (u.status === 'banned') {
+      rows.push('<div class="mb-row" data-m="unban">恢复使用<span class="v">›</span></div>')
+    }
+    rows.push('<div class="mb-row" data-m="admin">' + (u.isAdmin ? '取消管理员' : '设为管理员') + '<span class="v">›</span></div>')
+    rows.push('<div class="mb-row danger" data-m="del">删除账号</div>')
+    modal(
+      '<div class="mb-title">' + escHtml(u.name || u.uname) + '　@' + escHtml(u.uname) + '</div>' +
+      rows.join('') +
+      '<div class="mb-cancel" data-m="cancel">取消</div>'
+    )
+    const box = $('#modalBox')
+    box.querySelectorAll('[data-m]').forEach(el => {
+      el.onclick = () => {
+        const act = el.dataset.m
+        closeModal()
+        if (act === 'approve') adminDecide(u, true)
+        if (act === 'reject') adminDecide(u, false)
+        if (act === 'ban') adminConfirm('禁用账号', '禁用后该账号会立即下线，且无法再登录；账号及其会话数据保留，可随时恢复。', '确认禁用', () => adminCall('setBan', { id: u.id, ban: true }, '已禁用'))
+        if (act === 'unban') adminCall('setBan', { id: u.id, ban: false }, '已恢复使用')
+        if (act === 'admin') adminCall('setAdmin', { id: u.id, admin: !u.isAdmin }, u.isAdmin ? '已取消管理员' : '已设为管理员')
+        if (act === 'del') adminConfirm('删除账号', '删除后该账号的登录凭证、参与的所有会话、消息与图片密文都会被永久删除，无法恢复。确认删除「' + (u.name || u.uname) + '」？', '确认删除', () => adminCall('removeUser', { id: u.id }, '已删除账号'))
+      }
     })
   }
 
-  async function decide(id, pass, row) {
+  function adminConfirm(title, desc, btn, fn) {
+    modal(
+      '<div class="mb-title">' + escHtml(title) + '</div>' +
+      '<div class="adm-tip">' + escHtml(desc) + '</div>' +
+      '<div class="mb-row danger" data-c="ok">' + escHtml(btn) + '</div>' +
+      '<div class="mb-cancel" data-c="no">取消</div>'
+    )
+    const box = $('#modalBox')
+    box.querySelector('[data-c="ok"]').onclick = () => { closeModal(); fn() }
+    box.querySelector('[data-c="no"]').onclick = closeModal
+  }
+
+  async function adminCall(name, body, msg) {
     try {
-      await api('approve', { id, pass })
-      row.style.opacity = '0.35'
-      setTimeout(() => row.remove(), 260)
+      await api(name, body)
+      toast(msg || '已操作')
+      await refreshAdmin()
+    } catch (e) {
+      toast(e.message)
+    }
+  }
+
+  async function adminDecide(u, pass, row) {
+    try {
+      await api('approve', { id: u.id, pass })
       toast(pass ? '已通过' : '已拒绝')
+      if (row) {
+        row.style.opacity = '0.35'
+        setTimeout(() => row.remove(), 260)
+      }
       loadPending()
+      if (!row) refreshAdmin()
     } catch (e) {
       toast(e.message)
     }

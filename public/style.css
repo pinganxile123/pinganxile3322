@@ -825,6 +825,8 @@ body {
   font-family: inherit;
 }
 .pend-actions button.pass { color: var(--cyan); border-color: rgba(79, 240, 200, 0.4); }
+.adm-go { color: var(--dim); font-size: 12px; flex-shrink: 0; padding-left: 4px; }
+.adm-tip { color: var(--dim); font-size: 12px; line-height: 1.7; margin: -2px 0 14px; text-align: center; }
 
 /* ─────────────────────────── 弹层 ─────────────────────────── */
 
