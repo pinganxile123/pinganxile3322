@@ -66,9 +66,7 @@
     imgCache: new Map(),
     viewingBid: '',
     playingBid: '',
-    rec: null,
-    locked: false,
-    lockResume: null
+    rec: null
   }
 
   function readId() {
@@ -321,10 +319,13 @@
 
   let adLeft = 3
   let adTimer = null
+  let splashDone = false
 
   function startSplash() {
     adLeft = 3
+    splashDone = false
     $('#adSkip').textContent = '跳过 3'
+    $('#adSkip').classList.remove('ready')
     clearInterval(adTimer)
     adTimer = setInterval(() => {
       adLeft--
@@ -337,17 +338,25 @@
       $('#adSkip').textContent = '跳过 ' + adLeft
     }, 1000)
 
-    $('#adSkip').onclick = () => {
-      clearInterval(adTimer)
-      enterGame()
-    }
+    $('#adSkip').onclick = finishSplash
 
     setTimeout(() => {
-      if ($('#splash').classList.contains('active')) {
-        clearInterval(adTimer)
-        enterGame()
-      }
+      if ($('#splash').classList.contains('active')) finishSplash()
     }, 4200)
+  }
+
+  // 广告结束 / 点击跳过：已开启指纹解锁且有本机会话时，先验证再进会话列表
+  function finishSplash() {
+    if (splashDone) return
+    splashDone = true
+    clearInterval(adTimer)
+    if (lockOn() && state.token && state.sk && !state.joinCode) {
+      show('game')
+      openEntryLock()
+      return
+    }
+    enterGame()
+    if (!state.joinCode) setTimeout(resumeSession, 200)
   }
 
   function enterGame() {
@@ -528,11 +537,14 @@
     return on
   }
 
-  /* ------------------------------------------------------- 聊天锁 */
+  /* ------------------------------------------------------- 入口指纹锁 */
 
   const LOCK_KEY = 'gl.lock'
   const LOCK_CRED = 'gl.lock.cred'
   let lockBusy = false
+  let gateMode = 'bio'
+  let gateBioOk = false
+  let gateOpen = false
 
   function lockOn() {
     try {
@@ -592,17 +604,6 @@
       if (p && typeof p.verify === 'function') return p
     } catch (_) {}
     return null
-  }
-
-  function isNativeApp() {
-    try {
-      const C = window.Capacitor
-      if (!C) return false
-      if (typeof C.isNativePlatform === 'function') return C.isNativePlatform()
-      return !!C.isNative
-    } catch (_) {
-      return false
-    }
   }
 
   // 浏览器端：用 WebAuthn 绑定本机系统面容 / 指纹（只保存凭证 ID，不存任何生物特征）
@@ -727,49 +728,58 @@
     if (m) shake('#lkErr')
   }
 
-  function lockRefreshUI() {
+  function applyGateMode(mode) {
+    gateMode = mode
     const bio = $('#lkBio')
-    if (!bio) return
-    lockBioAvailable().then(ok => {
-      bio.hidden = !ok
-      $('#lkOr').hidden = !ok
-    })
-  }
-
-  // resume：解锁后要执行的进房加载；不传则视为已有会话重新渲染
-  function lockChat(resume) {
-    if (state.locked) return
-    state.locked = true
-    state.lockResume = resume || null
-    stopVoice()
-    cancelRecording()
-    $('#chat').classList.add('locked')
-    const box = $('#chatLock')
-    if (box) box.hidden = false
-    $('#lkPass').value = ''
-    lockErr('')
-    lockRefreshUI()
-  }
-
-  function unlockChat() {
-    if (!state.locked) return
-    const resume = state.lockResume
-    state.lockResume = null
-    state.locked = false
-    $('#chat').classList.remove('locked')
-    $('#chatLock').hidden = true
-    $('#lkPass').value = ''
-    lockErr('')
-    if (resume) resume()
-    else {
-      render()
-      markRead()
-      updateSub()
+    const passWrap = $('#lkPassWrap')
+    const sw = $('#lkSwitch')
+    const showBio = mode === 'bio' && gateBioOk
+    bio.hidden = !showBio
+    passWrap.hidden = showBio
+    if (gateBioOk) {
+      sw.hidden = false
+      sw.textContent = showBio ? '切换密码解锁' : '切换指纹解锁'
+    } else {
+      sw.hidden = true
     }
   }
 
+  function openEntryLock() {
+    gateOpen = true
+    const box = $('#entryLock')
+    if (box) box.hidden = false
+    $('#lkPass').value = ''
+    lockErr('')
+    lockBioAvailable().then(ok => {
+      if (!gateOpen) return
+      gateBioOk = ok
+      if (!ok) {
+        // 本机没有可用的指纹 / 面容时直接进入密码解锁
+        applyGateMode('pass')
+        return
+      }
+      applyGateMode('bio')
+      // App 内直接拉起系统指纹 / 面容验证；网页需点击按钮触发系统验证
+      if (nativeLock()) lockBioGo()
+    })
+  }
+
+  function closeEntryLock() {
+    gateOpen = false
+    const box = $('#entryLock')
+    if (box) box.hidden = true
+    $('#lkPass').value = ''
+    lockErr('')
+  }
+
+  function gatePassed() {
+    closeEntryLock()
+    if (state.me && state.me.status === 'approved') routeByStatus()
+    else resumeSession()
+  }
+
   async function lockBioGo() {
-    if (lockBusy) return
+    if (lockBusy || !gateOpen) return
     lockBusy = true
     lockErr('')
     try {
@@ -777,23 +787,26 @@
       if (p) {
         let r = null
         try { r = await p.verify() } catch (_) {}
-        if (r && r.ok) return unlockChat()
+        if (!gateOpen) return
+        if (r && r.ok) return gatePassed()
         if (r && r.reason === 'unavailable') {
-          $('#lkBio').hidden = true
-          $('#lkOr').hidden = true
+          gateBioOk = false
+          applyGateMode('pass')
           return lockErr('本机未设置面容 / 指纹，请输入密码解锁')
         }
-        return lockErr('验证未通过，可输入密码解锁')
+        return lockErr('验证未通过，可点击下方切换密码解锁')
       }
       const ok = await verifyBioWeb()
-      if (ok) return unlockChat()
-      lockErr('验证未通过，可输入密码解锁')
+      if (!gateOpen) return
+      if (ok) return gatePassed()
+      lockErr('验证未通过，可点击下方切换密码解锁')
     } finally {
       lockBusy = false
     }
   }
 
   async function lockPassGo() {
+    if (!gateOpen) return
     const pw = $('#lkPass').value || ''
     if (!pw) return lockErr('请输入登录密码')
     lockErr('')
@@ -802,7 +815,7 @@
     btn.textContent = '验证中…'
     try {
       const ok = await verifyPass(pw)
-      if (ok) return unlockChat()
+      if (ok) return gatePassed()
       lockErr('密码不对')
     } finally {
       btn.disabled = false
@@ -813,36 +826,36 @@
   async function toggleLock() {
     if (lockOn()) {
       setLock(false)
-      toast('聊天锁已关闭')
+      toast('指纹解锁已关闭')
       return
     }
     setLock(true)
     if (nativeLock()) {
-      toast('聊天锁已开启，进入聊天需面容 / 指纹或密码验证')
+      toast('指纹解锁已开启，广告后需验证进入会话列表')
       return
     }
     if (webauthnOk()) {
       const ok = await enrollBio()
-      toast(ok ? '聊天锁已开启，已绑定本机面容 / 指纹' : '聊天锁已开启，进入聊天可用密码解锁')
+      toast(ok ? '指纹解锁已开启，广告后需验证进入会话列表' : '指纹解锁已开启，广告后可用密码进入会话列表')
     } else {
-      toast('聊天锁已开启，进入聊天需输入密码')
+      toast('指纹解锁已开启，广告后需输入密码进入会话列表')
     }
-  }
-
-  function lockBackToList() {
-    state.lockResume = null
-    state.locked = false
-    $('#chat').classList.remove('locked')
-    $('#chatLock').hidden = true
-    stopRoomTimers()
-    state.room = null
-    state.msgs = []
-    show('list')
-    loadRooms()
   }
 
   function bindLock() {
     $('#lkBio').addEventListener('click', lockBioGo)
+    $('#lkSwitch').addEventListener('click', () => {
+      if (gateMode === 'pass') {
+        if (!gateBioOk) return
+        lockErr('')
+        applyGateMode('bio')
+        lockBioGo()
+      } else {
+        lockErr('')
+        applyGateMode('pass')
+        setTimeout(() => { try { $('#lkPass').focus() } catch (_) {} }, 60)
+      }
+    })
     $('#lkPass').addEventListener('keydown', e => {
       if (e.key === 'Enter') $('#lkGo').click()
     })
@@ -850,7 +863,6 @@
       if ($('#lkGo').disabled) return
       lockPassGo()
     })
-    $('#lkBack').addEventListener('click', lockBackToList)
   }
 
   function requestGate() {
@@ -1298,7 +1310,7 @@
       beep()
       if (state.room && state.room.id === d.roomId) {
         const m = ingest(d.msg)
-        if (m && !state.locked) {
+        if (m) {
           render()
           markRead()
         }
@@ -1434,7 +1446,7 @@
       html += '<div class="mb-row" data-act="join">输入配对码<span class="v">›</span></div>'
       if (admin) html += '<div class="mb-row" data-act="admin">账号管理' + (n ? '（' + n + '）' : '') + '<span class="v">›</span></div>'
       html += '<div class="mb-row" data-act="sound">新消息提示音<span class="v">' + (soundOn() ? '开' : '关') + '</span></div>'
-      html += '<div class="mb-row" data-act="lock">聊天锁<span class="v">' + (lockOn() ? '开' : '关') + '</span></div>'
+      html += '<div class="mb-row" data-act="lock">指纹解锁<span class="v">' + (lockOn() ? '开' : '关') + '</span></div>'
       if (state.me && state.me.uname) {
         html += '<div class="mb-row" data-act="pass">修改密码<span class="v">›</span></div>'
       }
@@ -1577,11 +1589,6 @@
     $('#feedInner').innerHTML = ''
     updateSub()
 
-    if (lockOn()) {
-      show('chat')
-      lockChat(() => enterRoom(room))
-      return
-    }
     enterRoom(room)
   }
 
@@ -2402,12 +2409,6 @@
     cancelRecording()
     revokeAllImg()
     closeViewer()
-    if (state.locked) {
-      state.locked = false
-      state.lockResume = null
-      $('#chat').classList.remove('locked')
-      $('#chatLock').hidden = true
-    }
     clearInterval(state.tickTimer)
     clearInterval(state.onlineTimer)
     clearInterval(state.waitTimer)
@@ -2424,12 +2425,7 @@
     // 改成密码登录后不再做「切后台 30 秒就锁屏」——那个机制原本配 6 位 PIN 才顺手，
     // 每次回来都敲一遍密码太折腾。需要离开时请用菜单里的「退出登录」。
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        // 切后台时把聊天锁上，回来需要重新验证
-        if (lockOn() && state.room && !state.locked) lockChat()
-      } else if (state.me) {
-        startHeartbeat()
-      }
+      if (!document.hidden && state.me) startHeartbeat()
     })
     window.addEventListener('beforeunload', stopAll)
   }
@@ -2486,8 +2482,6 @@
       setTimeout(resumeSession, 700)
     } else {
       startSplash()
-      // 广告页本来就要播几秒，恢复会话压到它快结束时再切，观感上像是「跳过广告进了主界面」
-      setTimeout(resumeSession, 3600)
     }
   }
 
