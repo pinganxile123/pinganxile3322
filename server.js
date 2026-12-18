@@ -673,6 +673,12 @@ api.send = async (body, res, ctx) => {
     const meta = db.blobs[bid]
     if (!meta || meta.room !== room.id) return fail(res, '图片不存在或已焚毁')
     msg = { id: rid(8), from: ctx.user.id, t: 'i', bid, at, readAt: 0 }
+  } else if (body.t === 'a') {
+    const bid = String(body.bid || '')
+    const meta = db.blobs[bid]
+    if (!meta || meta.room !== room.id) return fail(res, '语音不存在或已焚毁')
+    const dur = Math.max(1, Math.min(60, Math.round(Number(body.dur) || 0)))
+    msg = { id: rid(8), from: ctx.user.id, t: 'a', bid, dur, at, readAt: 0 }
   } else {
     const n = String(body.n || '')
     const b = String(body.b || '')

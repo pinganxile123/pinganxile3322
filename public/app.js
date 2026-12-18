@@ -64,7 +64,9 @@
     joined: false,
     pendingRead: {},
     imgCache: new Map(),
-    viewingBid: ''
+    viewingBid: '',
+    playingBid: '',
+    rec: null
   }
 
   function readId() {
@@ -257,6 +259,7 @@
   }
 
   function revokeImg(bid) {
+    if (state.playingBid === bid) stopVoice()
     const rec = state.imgCache.get(bid)
     if (rec && rec.url) {
       try {
@@ -268,6 +271,7 @@
   }
 
   function revokeAllImg() {
+    stopVoice()
     state.imgCache.forEach(rec => {
       if (rec && rec.url) {
         try {
@@ -1190,12 +1194,15 @@
     if (!raw || state.msgs.some(m => m.id === raw.id)) return null
     const mine = raw.from === state.me.id
     const img = raw.t === 'i'
+    const audio = raw.t === 'a'
     const m = {
       id: raw.id,
       mine,
       img,
-      bid: img ? raw.bid || '' : '',
-      text: img ? '' : openText(raw.n, raw.b),
+      audio,
+      bid: img || audio ? raw.bid || '' : '',
+      dur: audio ? Number(raw.dur) || 0 : 0,
+      text: img || audio ? '' : openText(raw.n, raw.b),
       at: raw.at,
       readAt: raw.readAt || 0
     }
@@ -1350,13 +1357,17 @@
 
   function msgNode(m) {
     const wrap = document.createElement('div')
-    wrap.className = 'msg ' + (m.mine ? 'mine' : 'their') + (m.img ? ' img-msg' : '')
+    wrap.className = 'msg ' + (m.mine ? 'mine' : 'their') +
+      (m.img ? ' img-msg' : '') + (m.audio ? ' voice-msg' : '') +
+      (m.audio && state.playingBid === m.bid ? ' playing' : '')
     wrap.dataset.mid = m.id
 
     const bubble = document.createElement('div')
-    bubble.className = 'bubble' + (m.img ? ' pic-b' : '')
+    bubble.className = 'bubble' + (m.img ? ' pic-b' : '') + (m.audio ? ' voice-b' : '')
     if (m.img) {
       bubble.appendChild(imgSlot(m))
+    } else if (m.audio) {
+      bubble.appendChild(voiceSlot(m))
     } else {
       bubble.textContent = m.text === null ? '无法解密' : m.text
       if (m.text === null) bubble.style.opacity = '0.5'
@@ -1391,6 +1402,88 @@
 
     wrap.appendChild(meta)
     return wrap
+  }
+
+  /* ------------------------------------------------------- 语音消息 */
+
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(sec))
+    return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0')
+  }
+
+  function voiceSlot(m) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'voice'
+    const icon = document.createElement('span')
+    icon.className = 'vplay'
+    icon.textContent = state.playingBid === m.bid ? '■' : '▶'
+    const waves = document.createElement('span')
+    waves.className = 'vwaves'
+    for (let i = 0; i < 5; i++) waves.appendChild(document.createElement('i'))
+    const dur = document.createElement('span')
+    dur.className = 'vdur'
+    dur.textContent = fmtDur(m.dur || 0)
+    btn.appendChild(icon)
+    btn.appendChild(waves)
+    btn.appendChild(dur)
+    if (m.pending || !m.bid) {
+      btn.classList.add('pending')
+      dur.textContent = '加密中…'
+    } else {
+      btn.addEventListener('click', () => playVoice(m))
+    }
+    return btn
+  }
+
+  function stopVoice() {
+    const au = voiceAudio
+    voiceAudio = null
+    state.playingBid = ''
+    if (au) {
+      try { au.pause() } catch (_) {}
+    }
+    document.querySelectorAll('#feedInner .msg.playing').forEach(el => {
+      el.classList.remove('playing')
+      const ic = el.querySelector('.vplay')
+      if (ic) ic.textContent = '▶'
+    })
+  }
+
+  let voiceAudio = null
+
+  async function playVoice(m) {
+    if (!m.bid) return
+    if (state.playingBid === m.bid) return stopVoice()
+    stopVoice()
+    const bid = m.bid
+    const url = await ensureImg(bid)
+    if (!url) return toast('语音已焚毁')
+    if (state.playingBid === bid) return
+    const au = new Audio(url)
+    voiceAudio = au
+    state.playingBid = bid
+    const node = $('#feedInner .msg[data-mid="' + m.id + '"]')
+    if (node) {
+      node.classList.add('playing')
+      const ic = node.querySelector('.vplay')
+      if (ic) ic.textContent = '■'
+    }
+    au.onended = () => { if (state.playingBid === bid) stopVoice() }
+    au.onerror = () => {
+      if (state.playingBid === bid) {
+        stopVoice()
+        toast('语音播放失败')
+      }
+    }
+    try {
+      await au.play()
+    } catch (_) {
+      if (state.playingBid === bid) {
+        stopVoice()
+        toast('无法播放语音')
+      }
+    }
   }
 
   // 图片位：已解密就直接给 <img>，没解就占位并异步拉密文
@@ -1518,6 +1611,156 @@
       const f = pick.files && pick.files[0]
       if (f) sendImage(f)
     })
+  }
+
+  /* ------------------------------------------------------- 发语音 */
+
+  function bindVoice() {
+    $('#btnMic').addEventListener('click', () => {
+      if (state.rec) finishRecording(false)
+      else startRecording()
+    })
+    $('#btnRecCancel').addEventListener('click', () => finishRecording(true))
+  }
+
+  function updateRecUI() {
+    const on = !!state.rec
+    $('#btnMic').classList.toggle('rec-on', on)
+    $('#recBar').hidden = !on
+    if (on) $('#recTime').textContent = '0:00'
+  }
+
+  async function startRecording() {
+    if (!state.shared || !state.room) return toast('对方还没加入')
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+      return toast('当前环境不支持录音')
+    }
+    let stream
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true }
+      })
+    } catch (e) {
+      const n = e && e.name
+      if (n === 'NotAllowedError' || n === 'SecurityError') return toast('没有麦克风权限，请在浏览器或系统设置里允许')
+      if (n === 'NotFoundError') return toast('没有检测到麦克风')
+      return toast('无法启动录音')
+    }
+    let rec
+    const mimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']
+    const mime = mimes.find(t => {
+      try { return MediaRecorder.isTypeSupported(t) } catch (_) { return false }
+    }) || ''
+    try {
+      rec = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 32000 } : { audioBitsPerSecond: 32000 })
+    } catch (_) {
+      try {
+        rec = new MediaRecorder(stream)
+      } catch (e2) {
+        stream.getTracks().forEach(t => { try { t.stop() } catch (_) {} })
+        return toast('无法启动录音')
+      }
+    }
+    const chunks = []
+    const startedAt = Date.now()
+    const rs = {
+      rec,
+      stream,
+      chunks,
+      startedAt,
+      timer: null,
+      cancel: false,
+      mime: rec.mimeType || mime || 'audio/webm'
+    }
+    state.rec = rs
+    rec.ondataavailable = e => {
+      if (e.data && e.data.size) chunks.push(e.data)
+    }
+    rec.onstop = async () => {
+      clearInterval(rs.timer)
+      stream.getTracks().forEach(t => { try { t.stop() } catch (_) {} })
+      if (state.rec === rs) state.rec = null
+      updateRecUI()
+      const dur = Math.round((Date.now() - startedAt) / 1000)
+      if (rs.cancel) return
+      if (!chunks.length || dur < 1) return toast('说话时间太短')
+      await sendVoice(new Blob(chunks, { type: rs.mime }), Math.min(60, Math.max(1, dur)))
+    }
+    try {
+      rec.start(250)
+    } catch (_) {
+      stream.getTracks().forEach(t => { try { t.stop() } catch (_) {} })
+      state.rec = null
+      updateRecUI()
+      return toast('无法启动录音')
+    }
+    rs.timer = setInterval(() => {
+      if (!state.rec) return
+      const s = Math.floor((Date.now() - startedAt) / 1000)
+      $('#recTime').textContent = fmtDur(s)
+      if (s >= 60) finishRecording(false)
+    }, 200)
+    updateRecUI()
+  }
+
+  function finishRecording(cancel) {
+    const r = state.rec
+    if (!r) return
+    r.cancel = !!cancel
+    try {
+      if (r.rec.state !== 'inactive') r.rec.stop()
+    } catch (_) {}
+  }
+
+  function cancelRecording() {
+    if (state.rec) finishRecording(true)
+  }
+
+  async function sendVoice(blob, dur) {
+    if (!state.shared || !state.room) return toast('对方还没加入')
+    const fake = {
+      id: 'tmp_' + Date.now(),
+      mine: true,
+      img: false,
+      audio: true,
+      bid: '',
+      dur,
+      pending: true,
+      text: '',
+      at: Date.now(),
+      readAt: 0
+    }
+    state.msgs.push(fake)
+    render()
+    scrollEnd()
+    try {
+      const u8 = new Uint8Array(await blob.arrayBuffer())
+      if (!u8.length) throw new Error('录音是空的')
+      if (u8.length > 2.2 * 1024 * 1024) throw new Error('录音太长，请缩短一点')
+      const sealed = sealBytes(u8)
+      const up = await api('blob', {
+        roomId: state.room.id,
+        n: sealed.n,
+        b: sealed.b,
+        y: blob.type || 'audio/webm'
+      })
+      state.imgCache.set(up.bid, { url: URL.createObjectURL(blob) })
+      fake.bid = up.bid
+      fake.pending = false
+      render()
+      const r = await api('send', { roomId: state.room.id, t: 'a', bid: up.bid, dur })
+      fake.id = r.id
+      fake.at = r.at
+      if (state.pendingRead[r.id]) {
+        fake.readAt = state.pendingRead[r.id]
+        delete state.pendingRead[r.id]
+      }
+      render()
+    } catch (e) {
+      state.msgs = state.msgs.filter(m => m !== fake)
+      render()
+      toast(e && e.message ? e.message : '语音发送失败')
+    }
   }
 
   async function sendImage(file) {
@@ -1796,6 +2039,7 @@
 
   function stopRoomTimers() {
     state.pendingRead = {}
+    cancelRecording()
     revokeAllImg()
     closeViewer()
     clearInterval(state.tickTimer)
@@ -1853,6 +2097,7 @@
     bindNew()
     bindSend()
     bindPic()
+    bindVoice()
     bindChat()
     bindCommon()
     bindLifecycle()
