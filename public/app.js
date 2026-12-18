@@ -66,7 +66,9 @@
     imgCache: new Map(),
     viewingBid: '',
     playingBid: '',
-    rec: null
+    rec: null,
+    locked: false,
+    lockResume: null
   }
 
   function readId() {
@@ -526,6 +528,331 @@
     return on
   }
 
+  /* ------------------------------------------------------- 聊天锁 */
+
+  const LOCK_KEY = 'gl.lock'
+  const LOCK_CRED = 'gl.lock.cred'
+  let lockBusy = false
+
+  function lockOn() {
+    try {
+      return localStorage.getItem(LOCK_KEY) === '1'
+    } catch (_) {
+      return false
+    }
+  }
+
+  function setLock(on) {
+    try {
+      localStorage.setItem(LOCK_KEY, on ? '1' : '0')
+    } catch (_) {}
+  }
+
+  function credId() {
+    try {
+      return localStorage.getItem(LOCK_CRED) || ''
+    } catch (_) {
+      return ''
+    }
+  }
+
+  function b64urlOf(u8) {
+    let bin = ''
+    for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i])
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  }
+
+  function fromB64url(str) {
+    const s = str.replace(/-/g, '+').replace(/_/g, '/')
+    const bin = atob(s + '==='.slice((s.length + 3) % 4))
+    const out = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+    return out
+  }
+
+  function webauthnOk() {
+    return !!(window.isSecureContext && window.PublicKeyCredential && navigator.credentials &&
+      typeof navigator.credentials.create === 'function' && typeof navigator.credentials.get === 'function')
+  }
+
+  async function platformAuthOk() {
+    try {
+      if (!webauthnOk()) return false
+      if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') return false
+      return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+    } catch (_) {
+      return false
+    }
+  }
+
+  function nativeLock() {
+    try {
+      const C = window.Capacitor
+      const p = C && C.Plugins && C.Plugins.ChatLock
+      if (p && typeof p.verify === 'function') return p
+    } catch (_) {}
+    return null
+  }
+
+  function isNativeApp() {
+    try {
+      const C = window.Capacitor
+      if (!C) return false
+      if (typeof C.isNativePlatform === 'function') return C.isNativePlatform()
+      return !!C.isNative
+    } catch (_) {
+      return false
+    }
+  }
+
+  // 浏览器端：用 WebAuthn 绑定本机系统面容 / 指纹（只保存凭证 ID，不存任何生物特征）
+  async function enrollBio() {
+    if (!webauthnOk()) return false
+    try {
+      const cred = await navigator.credentials.create({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          rp: { name: '星轨合成', id: location.hostname },
+          user: {
+            id: crypto.getRandomValues(new Uint8Array(16)),
+            name: (state.me && state.me.uname) || 'ghostlink',
+            displayName: (state.me && state.me.name) || 'GhostLink'
+          },
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+          authenticatorSelection: {
+            authenticatorAttachment: 'platform',
+            userVerification: 'required',
+            residentKey: 'preferred'
+          },
+          timeout: 60000,
+          attestation: 'none'
+        }
+      })
+      if (!cred || !cred.rawId) return false
+      localStorage.setItem(LOCK_CRED, b64urlOf(new Uint8Array(cred.rawId)))
+      return true
+    } catch (_) {
+      return false
+    }
+  }
+
+  async function verifyBioWeb() {
+    const cid = credId()
+    if (!cid || !webauthnOk()) return false
+    try {
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          allowCredentials: [{ type: 'public-key', id: fromB64url(cid) }],
+          userVerification: 'required',
+          timeout: 60000
+        }
+      })
+      return !!assertion
+    } catch (_) {
+      return false
+    }
+  }
+
+  async function lockBioAvailable() {
+    if (nativeLock()) return true
+    if (!credId()) return false
+    return platformAuthOk()
+  }
+
+  function bytesEq(a, b) {
+    if (!a || !b || a.length !== b.length) return false
+    let d = 0
+    for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i]
+    return d === 0
+  }
+
+  // 离线校验登录密码：用密码重新解开本机缓存的加密私钥盒，与当前会话私钥比对
+  async function verifyPass(pw) {
+    const rec = readId()
+    if (!rec) return false
+    if (rec.keySalt && rec.keyBox && rec.keyBox.b && rec.keyBox.n) {
+      try {
+        const kek = await derive(pw, rec.keySalt)
+        const skTry = nacl.secretbox.open(b64d(rec.keyBox.b), b64d(rec.keyBox.n), kek)
+        if (!skTry) return false
+        let skNow = state.sk
+        if (!skNow) {
+          try {
+            const raw = sessionStorage.getItem(SK_KEY)
+            if (raw) skNow = b64d(raw)
+          } catch (_) {}
+        }
+        if (!skNow) return false
+        return bytesEq(skTry, skNow)
+      } catch (_) {
+        return false
+      }
+    }
+    // 旧会话本机没有缓存 keyBox：走一次服务器登录校验，并刷新本地 token
+    try {
+      const s = await api('salt', { uname: rec.uname })
+      if (!s.exists) return false
+      const authKey = b64e(await derive(pw, s.authSalt))
+      const data = await api('login', { uname: rec.uname, authKey })
+      const kek = await derive(pw, data.keySalt || s.keySalt)
+      const sk = nacl.secretbox.open(b64d(data.keyBox.b), b64d(data.keyBox.n), kek)
+      if (!sk) return false
+      state.token = data.token
+      state.sk = sk
+      try { sessionStorage.setItem(SK_KEY, b64e(sk)) } catch (_) {}
+      saveSession({
+        id: data.id,
+        token: data.token,
+        uname: data.uname,
+        name: data.name,
+        pub: data.pubKey,
+        status: data.status,
+        isAdmin: data.isAdmin,
+        keySalt: data.keySalt || s.keySalt,
+        keyBox: data.keyBox
+      })
+      stopSSE()
+      startSSE()
+      return true
+    } catch (_) {
+      return false
+    }
+  }
+
+  function lockErr(m) {
+    const el = $('#lkErr')
+    if (!el) return
+    el.textContent = m || ''
+    if (m) shake('#lkErr')
+  }
+
+  function lockRefreshUI() {
+    const bio = $('#lkBio')
+    if (!bio) return
+    lockBioAvailable().then(ok => {
+      bio.hidden = !ok
+      $('#lkOr').hidden = !ok
+    })
+  }
+
+  // resume：解锁后要执行的进房加载；不传则视为已有会话重新渲染
+  function lockChat(resume) {
+    if (state.locked) return
+    state.locked = true
+    state.lockResume = resume || null
+    stopVoice()
+    cancelRecording()
+    $('#chat').classList.add('locked')
+    const box = $('#chatLock')
+    if (box) box.hidden = false
+    $('#lkPass').value = ''
+    lockErr('')
+    lockRefreshUI()
+  }
+
+  function unlockChat() {
+    if (!state.locked) return
+    const resume = state.lockResume
+    state.lockResume = null
+    state.locked = false
+    $('#chat').classList.remove('locked')
+    $('#chatLock').hidden = true
+    $('#lkPass').value = ''
+    lockErr('')
+    if (resume) resume()
+    else {
+      render()
+      markRead()
+      updateSub()
+    }
+  }
+
+  async function lockBioGo() {
+    if (lockBusy) return
+    lockBusy = true
+    lockErr('')
+    try {
+      const p = nativeLock()
+      if (p) {
+        let r = null
+        try { r = await p.verify() } catch (_) {}
+        if (r && r.ok) return unlockChat()
+        if (r && r.reason === 'unavailable') {
+          $('#lkBio').hidden = true
+          $('#lkOr').hidden = true
+          return lockErr('本机未设置面容 / 指纹，请输入密码解锁')
+        }
+        return lockErr('验证未通过，可输入密码解锁')
+      }
+      const ok = await verifyBioWeb()
+      if (ok) return unlockChat()
+      lockErr('验证未通过，可输入密码解锁')
+    } finally {
+      lockBusy = false
+    }
+  }
+
+  async function lockPassGo() {
+    const pw = $('#lkPass').value || ''
+    if (!pw) return lockErr('请输入登录密码')
+    lockErr('')
+    const btn = $('#lkGo')
+    btn.disabled = true
+    btn.textContent = '验证中…'
+    try {
+      const ok = await verifyPass(pw)
+      if (ok) return unlockChat()
+      lockErr('密码不对')
+    } finally {
+      btn.disabled = false
+      btn.textContent = '密码解锁'
+    }
+  }
+
+  async function toggleLock() {
+    if (lockOn()) {
+      setLock(false)
+      toast('聊天锁已关闭')
+      return
+    }
+    setLock(true)
+    if (nativeLock()) {
+      toast('聊天锁已开启，进入聊天需面容 / 指纹或密码验证')
+      return
+    }
+    if (webauthnOk()) {
+      const ok = await enrollBio()
+      toast(ok ? '聊天锁已开启，已绑定本机面容 / 指纹' : '聊天锁已开启，进入聊天可用密码解锁')
+    } else {
+      toast('聊天锁已开启，进入聊天需输入密码')
+    }
+  }
+
+  function lockBackToList() {
+    state.lockResume = null
+    state.locked = false
+    $('#chat').classList.remove('locked')
+    $('#chatLock').hidden = true
+    stopRoomTimers()
+    state.room = null
+    state.msgs = []
+    show('list')
+    loadRooms()
+  }
+
+  function bindLock() {
+    $('#lkBio').addEventListener('click', lockBioGo)
+    $('#lkPass').addEventListener('keydown', e => {
+      if (e.key === 'Enter') $('#lkGo').click()
+    })
+    $('#lkGo').addEventListener('click', () => {
+      if ($('#lkGo').disabled) return
+      lockPassGo()
+    })
+    $('#lkBack').addEventListener('click', lockBackToList)
+  }
+
   function requestGate() {
     const rec = readId()
     setMode('login')
@@ -615,7 +942,7 @@
   }
 
   function saveSession(o) {
-    writeId({
+    const rec = {
       v: 4,
       id: o.id || '',
       token: o.token || '',
@@ -624,7 +951,11 @@
       pub: o.pub || '',
       status: o.status || '',
       isAdmin: !!o.isAdmin
-    })
+    }
+    // 加密后的私钥盒子只存本机，用于聊天锁的离线密码校验（与服务器上那份完全相同，无法脱离密码解开）
+    if (o.keySalt) rec.keySalt = o.keySalt
+    if (o.keyBox && o.keyBox.b && o.keyBox.n) rec.keyBox = { n: o.keyBox.n, b: o.keyBox.b }
+    writeId(rec)
   }
 
   async function doRegister() {
@@ -672,7 +1003,9 @@
         name: data.name,
         pub: b64e(kp.publicKey),
         status: data.status,
-        isAdmin: data.isAdmin
+        isAdmin: data.isAdmin,
+        keySalt: s.keySalt,
+        keyBox: { n: b64e(nonce), b: b64e(sealed) }
       })
       state.me = { id: data.id, name: data.name, uname: data.uname, status: data.status, isAdmin: data.isAdmin }
       $('#pass').value = ''
@@ -723,7 +1056,9 @@
         name: data.name,
         pub: data.pubKey,
         status: data.status,
-        isAdmin: data.isAdmin
+        isAdmin: data.isAdmin,
+        keySalt: data.keySalt || s.keySalt,
+        keyBox: data.keyBox
       })
       state.me = { id: data.id, name: data.name, uname: data.uname, status: data.status, isAdmin: data.isAdmin }
       $('#pass').value = ''
@@ -885,13 +1220,18 @@
         const kek = await derive(newP, keySalt)
         const nonce = nacl.randomBytes(24)
         const sealed = nacl.secretbox(sk, nonce, kek)
+        const newBox = { n: b64e(nonce), b: b64e(sealed) }
         await api('changePass', {
           oldAuthKey,
           authSalt,
           keySalt,
           newAuthKey,
-          keyBox: { n: b64e(nonce), b: b64e(sealed) }
+          keyBox: newBox
         })
+        const cur = readId() || {}
+        cur.keySalt = keySalt
+        cur.keyBox = newBox
+        writeId(cur)
         closeModal()
         toast('密码已修改')
       } catch (e) {
@@ -953,7 +1293,7 @@
       beep()
       if (state.room && state.room.id === d.roomId) {
         const m = ingest(d.msg)
-        if (m) {
+        if (m && !state.locked) {
           render()
           markRead()
         }
@@ -1089,6 +1429,7 @@
       html += '<div class="mb-row" data-act="join">输入配对码<span class="v">›</span></div>'
       if (admin) html += '<div class="mb-row" data-act="admin">账号管理' + (n ? '（' + n + '）' : '') + '<span class="v">›</span></div>'
       html += '<div class="mb-row" data-act="sound">新消息提示音<span class="v">' + (soundOn() ? '开' : '关') + '</span></div>'
+      html += '<div class="mb-row" data-act="lock">聊天锁<span class="v">' + (lockOn() ? '开' : '关') + '</span></div>'
       if (state.me && state.me.uname) {
         html += '<div class="mb-row" data-act="pass">修改密码<span class="v">›</span></div>'
       }
@@ -1108,6 +1449,7 @@
           if (act === 'join') askCode()
           if (act === 'admin') openAdmin()
           if (act === 'sound') toggleSound()
+          if (act === 'lock') toggleLock()
           if (act === 'pass') openPassModal()
           if (act === 'logout') doLogout()
         })
@@ -1228,7 +1570,20 @@
     $('.compose').style.display = room.partnerKey ? '' : 'none'
     $('#input').value = ''
     $('#feedInner').innerHTML = ''
+    updateSub()
 
+    if (lockOn()) {
+      show('chat')
+      lockChat(() => enterRoom(room))
+      return
+    }
+    enterRoom(room)
+  }
+
+  // 聊天锁通过后的真正进房加载（历史消息、计时器等）
+  async function enterRoom(room) {
+    if (!state.room) return
+    const id = state.room.id
     show('chat')
     updateSub()
 
@@ -2042,6 +2397,12 @@
     cancelRecording()
     revokeAllImg()
     closeViewer()
+    if (state.locked) {
+      state.locked = false
+      state.lockResume = null
+      $('#chat').classList.remove('locked')
+      $('#chatLock').hidden = true
+    }
     clearInterval(state.tickTimer)
     clearInterval(state.onlineTimer)
     clearInterval(state.waitTimer)
@@ -2058,7 +2419,12 @@
     // 改成密码登录后不再做「切后台 30 秒就锁屏」——那个机制原本配 6 位 PIN 才顺手，
     // 每次回来都敲一遍密码太折腾。需要离开时请用菜单里的「退出登录」。
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && state.me) startHeartbeat()
+      if (document.hidden) {
+        // 切后台时把聊天锁上，回来需要重新验证
+        if (lockOn() && state.room && !state.locked) lockChat()
+      } else if (state.me) {
+        startHeartbeat()
+      }
     })
     window.addEventListener('beforeunload', stopAll)
   }
@@ -2100,6 +2466,7 @@
     bindVoice()
     bindChat()
     bindCommon()
+    bindLock()
     bindLifecycle()
 
     setRing(ringPct)

@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>星轨合成 · StarForge</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='10' fill='%234ff0c8'/></svg>">
-<link rel="stylesheet" href="style.css?v=12">
+<link rel="stylesheet" href="style.css?v=13">
 </head>
 <body>
 
@@ -202,6 +202,28 @@
       <span>等待对方加入 · 配对码 <b id="waitCode"></b></span>
       <button id="btnCopy">复制</button>
     </div>
+
+    <!-- 聊天锁：验证身份后才显示聊天内容 -->
+    <div class="chatlock" id="chatLock" hidden>
+      <div class="lk-box">
+        <div class="lk-lock" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4.5" y="10" width="15" height="10" rx="3"></rect>
+            <path d="M8 10V7.5a4 4 0 0 1 8 0V10"></path>
+            <circle cx="12" cy="15" r="1.4"></circle>
+          </svg>
+        </div>
+        <div class="lk-title">聊天已锁定</div>
+        <div class="lk-sub">验证身份后查看聊天内容</div>
+        <button class="auth-btn lk-bio" id="lkBio" type="button">面容 / 指纹解锁</button>
+        <div class="lk-or" id="lkOr"><span>或输入登录密码</span></div>
+        <input class="inp lk-pass" id="lkPass" type="password" placeholder="登录密码" autocomplete="current-password">
+        <div class="sheet-err" id="lkErr"></div>
+        <button class="lk-go" id="lkGo" type="button">密码解锁</button>
+        <div class="lk-tip">聊天锁仅在本机生效，不存人脸数据<br>忘记验证方式可在首页 ＋ 菜单关闭</div>
+        <div class="lk-back" id="lkBack">返回会话列表</div>
+      </div>
+    </div>
   </section>
 
   <!-- ───────────────────────── 审核面板 ───────────────────────── -->
@@ -231,6 +253,6 @@
 </div>
 
 <script src="nacl.js"></script>
-<script src="app.js?v=12"></script>
+<script src="app.js?v=13"></script>
 </body>
 </html>
