@@ -879,7 +879,10 @@
     miss: 0,
     other: 0,
     libPromise: null,
+    detectPromise: null,
     modelPromise: null,
+    recogStarted: false,
+    recogFailed: false,
     denied: false,
     warned: false,
     canvas: null
@@ -941,21 +944,30 @@
     return faceGuard.libPromise
   }
 
-  function ensureFaceModels() {
+  function ensureDetectModels() {
     return ensureFaceLib().then(fa => {
-      if (
-        fa.nets.tinyFaceDetector.isLoaded &&
-        fa.nets.faceLandmark68TinyNet.isLoaded &&
-        fa.nets.faceRecognitionNet.isLoaded
-      ) {
-        return fa
-      }
-      if (!faceGuard.modelPromise) {
-        faceGuard.modelPromise = Promise.all([
+      if (fa.nets.tinyFaceDetector.isLoaded && fa.nets.faceLandmark68TinyNet.isLoaded) return fa
+      if (!faceGuard.detectPromise) {
+        faceGuard.detectPromise = Promise.all([
           fa.nets.tinyFaceDetector.loadFromUri(FACE_MODELS),
-          fa.nets.faceLandmark68TinyNet.loadFromUri(FACE_MODELS),
-          fa.nets.faceRecognitionNet.loadFromUri(FACE_MODELS)
+          fa.nets.faceLandmark68TinyNet.loadFromUri(FACE_MODELS)
         ])
+          .then(() => fa)
+          .catch(e => {
+            faceGuard.detectPromise = null
+            throw e
+          })
+      }
+      return faceGuard.detectPromise
+    })
+  }
+
+  // 身份识别模型较大（约 6.4MB），放在后台加载，不阻塞摄像头遮挡守护启动
+  function ensureRecogModel() {
+    return ensureFaceLib().then(fa => {
+      if (fa.nets.faceRecognitionNet.isLoaded) return fa
+      if (!faceGuard.modelPromise) {
+        faceGuard.modelPromise = fa.nets.faceRecognitionNet.loadFromUri(FACE_MODELS)
           .then(() => fa)
           .catch(e => {
             faceGuard.modelPromise = null
@@ -1012,7 +1024,7 @@
       })
     }
     try {
-      await ensureFaceModels()
+      await ensureDetectModels()
       if (!alive()) return
       if (!lockOn() || !state.room || state.locked) return
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -1061,6 +1073,18 @@
       clearInterval(faceGuard.timer)
       faceGuard.timer = setInterval(faceTick, FACE_TICK)
       faceTick()
+      if (!faceGuard.recogStarted || faceGuard.recogFailed) {
+        faceGuard.recogStarted = true
+        faceGuard.recogFailed = false
+        ensureRecogModel()
+          .catch(() => {
+            faceGuard.recogFailed = true
+            if (!faceGuard.warned) {
+              faceGuard.warned = true
+              toast('身份识别模型加载失败，仅启用遮挡检测')
+            }
+          })
+      }
     } catch (e) {
       faceGuard.starting = false
       if (faceGuard.gen === gen) {
@@ -1096,21 +1120,23 @@
       const cv = faceGuard.canvas
       const ctx = cv.getContext('2d')
       ctx.drawImage(v, 0, 0, cv.width, cv.height)
-      const res = await fa
-        .detectSingleFace(cv, new fa.TinyFaceDetectorOptions({ inputSize: 128, scoreThreshold: 0.4 }))
-        .withFaceLandmarks(true)
-        .withFaceDescriptor()
+      const recogReady = !!(fa.nets.faceRecognitionNet && fa.nets.faceRecognitionNet.isLoaded)
+      let task = fa.detectSingleFace(cv, new fa.TinyFaceDetectorOptions({ inputSize: 128, scoreThreshold: 0.4 }))
+      if (recogReady) task = task.withFaceLandmarks(true).withFaceDescriptor()
+      const res = await task
       if (faceGuard.gen !== gen || !faceGuard.running || state.locked || !state.room) return
-      if (!res || !res.descriptor) {
+      if (!res || !res.detection) {
         faceMiss()
         return
       }
-      const box = res.detection && res.detection.box
+      const box = res.detection.box
       if (box && (box.width < 26 || box.height < 26)) {
         faceMiss()
         return
       }
       faceGuard.miss = 0
+      // 身份识别模型还没加载完：先只守着「遮挡 / 无人」，就绪后再比对是否本人
+      if (!recogReady || !res.descriptor) return
       const desc = res.descriptor
       const ref = faceRefGet()
       if (!ref) {
