@@ -526,6 +526,72 @@
     return on
   }
 
+  /* ------------------------------------------------------- 听筒播放 */
+
+  const EAR_KEY = 'gl.ear'
+  let earHinted = false
+
+  function earOn() {
+    try {
+      return localStorage.getItem(EAR_KEY) !== '0'
+    } catch (_) {
+      return true
+    }
+  }
+
+  function setEar(on) {
+    try {
+      localStorage.setItem(EAR_KEY, on ? '1' : '0')
+    } catch (_) {}
+  }
+
+  function nativeAudioRoute() {
+    try {
+      const C = window.Capacitor
+      const p = C && C.Plugins && C.Plugins.AudioRoute
+      if (p && typeof p.setRoute === 'function') return p
+    } catch (_) {}
+    return null
+  }
+
+  function isNativeApp() {
+    try {
+      const C = window.Capacitor
+      if (!C) return false
+      if (typeof C.isNativePlatform === 'function') return C.isNativePlatform()
+      return !!C.isNative
+    } catch (_) {
+      return false
+    }
+  }
+
+  // route: 'earpiece' 切听筒；'normal' 恢复系统默认路由
+  function setAudioRoute(route) {
+    const p = nativeAudioRoute()
+    if (!p) {
+      if (route === 'earpiece' && !earHinted && !isNativeApp()) {
+        earHinted = true
+        toast('浏览器不支持听筒播放，请在 App 内使用')
+      }
+      return Promise.resolve()
+    }
+    try {
+      return Promise.resolve(p.setRoute({ route: route })).catch(() => {})
+    } catch (_) {
+      return Promise.resolve()
+    }
+  }
+
+  function toggleEar() {
+    const on = !earOn()
+    setEar(on)
+    if (!on) {
+      if (state.playingBid) stopVoice()
+    }
+    toast(on ? '语音默认听筒播放' : '语音默认扬声器播放')
+    return on
+  }
+
   function requestGate() {
     const rec = readId()
     setMode('login')
@@ -1089,6 +1155,7 @@
       html += '<div class="mb-row" data-act="join">输入配对码<span class="v">›</span></div>'
       if (admin) html += '<div class="mb-row" data-act="admin">账号管理' + (n ? '（' + n + '）' : '') + '<span class="v">›</span></div>'
       html += '<div class="mb-row" data-act="sound">新消息提示音<span class="v">' + (soundOn() ? '开' : '关') + '</span></div>'
+      html += '<div class="mb-row" data-act="ear">语音听筒播放<span class="v">' + (earOn() ? '开' : '关') + '</span></div>'
       if (state.me && state.me.uname) {
         html += '<div class="mb-row" data-act="pass">修改密码<span class="v">›</span></div>'
       }
@@ -1108,6 +1175,7 @@
           if (act === 'join') askCode()
           if (act === 'admin') openAdmin()
           if (act === 'sound') toggleSound()
+          if (act === 'ear') toggleEar()
           if (act === 'pass') openPassModal()
           if (act === 'logout') doLogout()
         })
@@ -1440,6 +1508,10 @@
     const au = voiceAudio
     voiceAudio = null
     state.playingBid = ''
+    if (voiceEarpiece) {
+      voiceEarpiece = false
+      setAudioRoute('normal')
+    }
     if (au) {
       try { au.pause() } catch (_) {}
     }
@@ -1451,6 +1523,7 @@
   }
 
   let voiceAudio = null
+  let voiceEarpiece = false
 
   async function playVoice(m) {
     if (!m.bid) return
@@ -1476,6 +1549,12 @@
         toast('语音播放失败')
       }
     }
+    // 默认走听筒（仅 Android App 内生效，浏览器内核无法强制切换音频路由）
+    if (earOn()) {
+      voiceEarpiece = true
+      await setAudioRoute('earpiece')
+    }
+    if (state.playingBid !== bid) return
     try {
       await au.play()
     } catch (_) {
@@ -2058,7 +2137,11 @@
     // 改成密码登录后不再做「切后台 30 秒就锁屏」——那个机制原本配 6 位 PIN 才顺手，
     // 每次回来都敲一遍密码太折腾。需要离开时请用菜单里的「退出登录」。
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && state.me) startHeartbeat()
+      if (document.hidden) {
+        stopVoice()
+      } else if (state.me) {
+        startHeartbeat()
+      }
     })
     window.addEventListener('beforeunload', stopAll)
   }
