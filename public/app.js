@@ -741,6 +741,7 @@
     if (state.locked) return
     state.locked = true
     state.lockResume = resume || null
+    stopFaceGuard()
     stopVoice()
     cancelRecording()
     $('#chat').classList.add('locked')
@@ -765,6 +766,7 @@
       render()
       markRead()
       updateSub()
+      if (lockOn() && state.room) startFaceGuard()
     }
   }
 
@@ -813,19 +815,24 @@
   async function toggleLock() {
     if (lockOn()) {
       setLock(false)
+      stopFaceGuard()
+      faceRefClear()
+      faceGuard.denied = false
+      faceGuard.warned = false
       toast('聊天锁已关闭')
       return
     }
     setLock(true)
+    const cam = faceSupported() ? '，进聊天启用摄像头防窥' : ''
     if (nativeLock()) {
-      toast('聊天锁已开启，进入聊天需面容 / 指纹或密码验证')
+      toast('聊天锁已开启，进入聊天需面容 / 指纹或密码验证' + cam)
       return
     }
     if (webauthnOk()) {
       const ok = await enrollBio()
-      toast(ok ? '聊天锁已开启，已绑定本机面容 / 指纹' : '聊天锁已开启，进入聊天可用密码解锁')
+      toast((ok ? '聊天锁已开启，已绑定本机面容 / 指纹' : '聊天锁已开启，进入聊天可用密码解锁') + cam)
     } else {
-      toast('聊天锁已开启，进入聊天需输入密码')
+      toast('聊天锁已开启，进入聊天需输入密码' + cam)
     }
   }
 
@@ -853,7 +860,301 @@
     $('#lkBack').addEventListener('click', lockBackToList)
   }
 
+  /* ------------------------------------------------------- 摄像头面部防窥 */
+
+  const FACE_TICK = 1200
+  const FACE_DIST = 0.55
+  const FACE_MISS_LIMIT = 3
+  const FACE_OTHER_LIMIT = 2
+  const FACE_MODELS = '/models'
+
+  const faceGuard = {
+    running: false,
+    starting: false,
+    busy: false,
+    gen: 0,
+    stream: null,
+    video: null,
+    timer: null,
+    miss: 0,
+    other: 0,
+    libPromise: null,
+    modelPromise: null,
+    denied: false,
+    warned: false,
+    canvas: null
+  }
+
+  function faceKey() {
+    const uid = (state.me && (state.me.id || state.me.uname)) || 'local'
+    return 'gl.face.' + uid
+  }
+
+  function faceRefGet() {
+    try {
+      const j = JSON.parse(localStorage.getItem(faceKey()) || 'null')
+      if (j && Array.isArray(j.w) && j.w.length === 128) return new Float32Array(j.w)
+    } catch (_) {}
+    return null
+  }
+
+  function faceRefSet(desc) {
+    try {
+      localStorage.setItem(faceKey(), JSON.stringify({ v: 1, w: Array.from(desc), at: Date.now() }))
+    } catch (_) {}
+  }
+
+  function faceRefClear() {
+    try {
+      localStorage.removeItem(faceKey())
+    } catch (_) {}
+  }
+
+  function faceSupported() {
+    return !!(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function')
+  }
+
+  function loadScriptOnce(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script')
+      s.src = src
+      s.async = true
+      s.onload = () => resolve()
+      s.onerror = () => reject(new Error('script error'))
+      document.head.appendChild(s)
+    })
+  }
+
+  function ensureFaceLib() {
+    if (window.faceapi) return Promise.resolve(window.faceapi)
+    if (!faceGuard.libPromise) {
+      faceGuard.libPromise = loadScriptOnce('/vendor/face-api.min.js?v=1')
+        .then(() => {
+          if (!window.faceapi) throw new Error('faceapi missing')
+          return window.faceapi
+        })
+        .catch(e => {
+          faceGuard.libPromise = null
+          throw e
+        })
+    }
+    return faceGuard.libPromise
+  }
+
+  function ensureFaceModels() {
+    return ensureFaceLib().then(fa => {
+      if (
+        fa.nets.tinyFaceDetector.isLoaded &&
+        fa.nets.faceLandmark68TinyNet.isLoaded &&
+        fa.nets.faceRecognitionNet.isLoaded
+      ) {
+        return fa
+      }
+      if (!faceGuard.modelPromise) {
+        faceGuard.modelPromise = Promise.all([
+          fa.nets.tinyFaceDetector.loadFromUri(FACE_MODELS),
+          fa.nets.faceLandmark68TinyNet.loadFromUri(FACE_MODELS),
+          fa.nets.faceRecognitionNet.loadFromUri(FACE_MODELS)
+        ])
+          .then(() => fa)
+          .catch(e => {
+            faceGuard.modelPromise = null
+            throw e
+          })
+      }
+      return faceGuard.modelPromise
+    })
+  }
+
+  function stopFaceGuard() {
+    faceGuard.gen++
+    faceGuard.starting = false
+    clearInterval(faceGuard.timer)
+    faceGuard.timer = null
+    faceGuard.running = false
+    if (faceGuard.video) {
+      try {
+        faceGuard.video.pause()
+      } catch (_) {}
+      try {
+        faceGuard.video.srcObject = null
+      } catch (_) {}
+      try {
+        faceGuard.video.remove()
+      } catch (_) {}
+      faceGuard.video = null
+    }
+    if (faceGuard.stream) {
+      faceGuard.stream.getTracks().forEach(t => {
+        try {
+          t.stop()
+        } catch (_) {}
+      })
+      faceGuard.stream = null
+    }
+    faceGuard.miss = 0
+    faceGuard.other = 0
+  }
+
+  async function startFaceGuard() {
+    if (!lockOn() || !state.room || state.locked) return
+    if (faceGuard.running || faceGuard.starting || faceGuard.denied) return
+    if (!faceSupported() || document.hidden) return
+    const gen = ++faceGuard.gen
+    faceGuard.starting = true
+    const alive = () => faceGuard.gen === gen && faceGuard.starting
+    const stopStream = stream => {
+      if (!stream) return
+      stream.getTracks().forEach(t => {
+        try {
+          t.stop()
+        } catch (_) {}
+      })
+    }
+    try {
+      await ensureFaceModels()
+      if (!alive()) return
+      if (!lockOn() || !state.room || state.locked) return
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: 'user',
+          width: { ideal: 320 },
+          height: { ideal: 240 },
+          frameRate: { ideal: 8, max: 12 }
+        }
+      })
+      if (!alive() || !lockOn() || !state.room || state.locked) {
+        stopStream(stream)
+        return
+      }
+      const v = document.createElement('video')
+      v.muted = true
+      v.playsInline = true
+      v.setAttribute('playsinline', '')
+      v.setAttribute('aria-hidden', 'true')
+      v.srcObject = stream
+      v.style.cssText = 'position:fixed;left:-4px;top:-4px;width:4px;height:4px;opacity:0;pointer-events:none;z-index:-1'
+      document.body.appendChild(v)
+      try {
+        await v.play()
+      } catch (_) {}
+      if (!alive() || !lockOn() || !state.room || state.locked) {
+        try {
+          v.pause()
+        } catch (_) {}
+        try {
+          v.srcObject = null
+        } catch (_) {}
+        try {
+          v.remove()
+        } catch (_) {}
+        stopStream(stream)
+        return
+      }
+      faceGuard.starting = false
+      faceGuard.running = true
+      faceGuard.stream = stream
+      faceGuard.video = v
+      faceGuard.miss = 0
+      faceGuard.other = 0
+      clearInterval(faceGuard.timer)
+      faceGuard.timer = setInterval(faceTick, FACE_TICK)
+      faceTick()
+    } catch (e) {
+      faceGuard.starting = false
+      if (faceGuard.gen === gen) {
+        faceGuard.denied = true
+        stopFaceGuard()
+        if (!faceGuard.warned) {
+          faceGuard.warned = true
+          toast(e && e.name === 'NotAllowedError' ? '未授权摄像头，面部防窥未启用' : '摄像头防窥不可用，仅启用聊天锁')
+        }
+      }
+    }
+  }
+
+  function faceMiss() {
+    faceGuard.other = 0
+    faceGuard.miss++
+    if (faceGuard.miss >= FACE_MISS_LIMIT) faceOut('未检测到本机面部，已退出聊天')
+  }
+
+  async function faceTick() {
+    if (!faceGuard.running || faceGuard.busy) return
+    const v = faceGuard.video
+    const fa = window.faceapi
+    if (!v || !fa || v.readyState < 2 || !v.videoWidth) return
+    faceGuard.busy = true
+    const gen = faceGuard.gen
+    try {
+      if (!faceGuard.canvas) {
+        faceGuard.canvas = document.createElement('canvas')
+        faceGuard.canvas.width = 160
+        faceGuard.canvas.height = 120
+      }
+      const cv = faceGuard.canvas
+      const ctx = cv.getContext('2d')
+      ctx.drawImage(v, 0, 0, cv.width, cv.height)
+      const res = await fa
+        .detectSingleFace(cv, new fa.TinyFaceDetectorOptions({ inputSize: 128, scoreThreshold: 0.4 }))
+        .withFaceLandmarks(true)
+        .withFaceDescriptor()
+      if (faceGuard.gen !== gen || !faceGuard.running || state.locked || !state.room) return
+      if (!res || !res.descriptor) {
+        faceMiss()
+        return
+      }
+      const box = res.detection && res.detection.box
+      if (box && (box.width < 26 || box.height < 26)) {
+        faceMiss()
+        return
+      }
+      faceGuard.miss = 0
+      const desc = res.descriptor
+      const ref = faceRefGet()
+      if (!ref) {
+        faceRefSet(desc)
+        faceGuard.other = 0
+        toast('已录入本机面部，面部防窥已开启')
+        return
+      }
+      const dist = fa.euclideanDistance(desc, ref)
+      if (dist > FACE_DIST) {
+        faceGuard.other++
+        if (faceGuard.other >= FACE_OTHER_LIMIT) faceOut('检测到非本机面部，已退出聊天')
+      } else {
+        faceGuard.other = 0
+      }
+    } catch (_) {
+      // 单帧检测失败忽略，下一轮再试
+    } finally {
+      faceGuard.busy = false
+    }
+  }
+
+  // 面部异常：直接退出聊天，回到初始游戏界面（保持登录状态，再进需重新解锁）
+  function faceOut(msg) {
+    stopFaceGuard()
+    stopRoomTimers()
+    state.room = null
+    state.msgs = []
+    state.shared = null
+    $('#feedInner').innerHTML = ''
+    $('#chatLock').hidden = true
+    $('#chat').classList.remove('locked')
+    state.locked = false
+    state.lockResume = null
+    show('game')
+    toast(msg || '面部识别异常，已退出聊天')
+  }
+
   function requestGate() {
+    // 已登录且会话有效：直接回到会话列表（例如面部防窥退出聊天后）
+    if (state.me && state.me.status === 'approved' && state.token && state.sk) {
+      routeByStatus()
+      return
+    }
     const rec = readId()
     setMode('login')
     $('#uname').value = (rec && rec.uname) || ''
@@ -1599,6 +1900,7 @@
     startOnlinePoll()
 
     if (!room.partnerKey) startWaiting()
+    if (lockOn()) startFaceGuard()
   }
 
   async function refreshRoom() {
@@ -2394,6 +2696,7 @@
 
   function stopRoomTimers() {
     state.pendingRead = {}
+    stopFaceGuard()
     cancelRecording()
     revokeAllImg()
     closeViewer()
@@ -2420,6 +2723,7 @@
     // 每次回来都敲一遍密码太折腾。需要离开时请用菜单里的「退出登录」。
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
+        stopFaceGuard()
         // 切后台时把聊天锁上，回来需要重新验证
         if (lockOn() && state.room && !state.locked) lockChat()
       } else if (state.me) {

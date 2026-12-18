@@ -934,10 +934,12 @@ function serveStatic(req, res, pathname) {
       })
     }
     const ext = path.extname(file).toLowerCase()
+    // 人脸识别模型与第三方库体积较大，按路径长缓存；页面主文件仍然 no-cache
+    const longCache = rel.startsWith('/models/') || rel.startsWith('/vendor/')
     res.writeHead(200, {
       'content-type': MIME[ext] || 'application/octet-stream',
-      // 前端文件一律强制回源校验：发版后立刻生效，不被浏览器/WebView 的旧缓存挡住
-      'cache-control': 'no-cache'
+      // 前端文件默认强制回源校验：发版后立刻生效，不被浏览器/WebView 的旧缓存挡住
+      'cache-control': longCache ? 'public, max-age=2592000' : 'no-cache'
     })
     res.end(buf)
   })
